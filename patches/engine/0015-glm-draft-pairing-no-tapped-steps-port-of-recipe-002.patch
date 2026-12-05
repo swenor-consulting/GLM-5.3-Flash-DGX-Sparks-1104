@@ -1,0 +1,121 @@
+From f4c063b4e5c479d0faaf97e798d0de22338f65d0 Mon Sep 17 00:00:00 2001
+From: chai <tsaitomd@gmail.com>
+Date: Sat, 5 Dec 2026 14:19:28 -0400
+Subject: [PATCH 7/7] glm: draft pairing, no tapped steps (port of recipe 0029
+ to v1.3.10)
+
+Hand port of chai-md's recipe patch 0029 (MiaAI-Lab/GLM-5.3-Flash-DGX-Sparks-1104#85),
+which does not apply to v1.3.10: prefillChunk moved to cuda_engine_prefill.zig and
+pairBody gained a `final` argument.
+
+A DFlash2 drafter and TF_GLM_PROMPT_PAIR now run together. pairedAt no longer
+refuses every step beside a drafter; it refuses only a step that reaches into the
+drafter's last window (tapsWanted: start + 2 * prefill_rows > len - WIN), because
+pairBody takes no taps (it returns BadPair on a tapped view). A pair wholly before
+that window gives the drafter nothing, exactly as two chunks alone do
+(prefillChunk nulls their taps and dflash.promptRun keeps none of their rows), so
+the drafter's context and the target's tokens are unchanged. prefill() checks the
+same rule on every rank (BadChunk), nulls both views' taps, and skips the target
+MTP rows beside a drafter as prefillChunk does since #4695.
+
+Not ported: 0029's dflash.zig pairTaps/promptIn/in-place ingest, which only serve
+a pair that taps; under the window rule no pair taps, and v1.3.10's pairBody
+refuses taps outright.
+
+Ported-by: Hestia (for Chris Swenor)
+---
+ zig/src/families/glm/cuda_prompt_pair.zig | 34 +++++++++++++++++++----
+ 1 file changed, 29 insertions(+), 5 deletions(-)
+
+diff --git a/zig/src/families/glm/cuda_prompt_pair.zig b/zig/src/families/glm/cuda_prompt_pair.zig
+index 839de6b74..b96b3e922 100644
+--- a/zig/src/families/glm/cuda_prompt_pair.zig
++++ b/zig/src/families/glm/cuda_prompt_pair.zig
+@@ -3,6 +3,7 @@ const std = @import("std");
+ const cuda = @import("cuda");
+ const fw = @import("cuda_forward.zig");
+ const weights = @import("cuda_weights.zig");
++const dflash = @import("dflash.zig");
+ const snapshots = @import("cuda_snapshots.zig");
+ const engine = @import("cuda_engine.zig");
+ const Engine = engine.Engine;
+@@ -58,24 +59,33 @@ pub fn piecesOf(e: *const Engine, b: *const fw.Buffers) ?*const fw.Pieces {
+     return if (b == &p.bp) &p.pieces else null;
+ }
+ 
+-/// Rank 0's choice for the step at `start` (the others take the ids it sends); not with a drafter, prompt rows or prof.
++/// Rank 0's choice for the step at `start` (the others take the ids it sends); not with prompt rows or prof, nor beside
++/// a drafter for a step that reaches into its last window (tapsWanted).
+ pub fn pairedAt(e: *const Engine, start: usize, len: usize, from: ?engine.Resume, marks: ?engine.Marks) bool {
+-    if (e.pair == null or !e.settings.pair or e.drafter != null or e.prompt_logprobs != null or e.prompt_profs[3] != null) return false;
++    if (e.pair == null or !e.settings.pair or e.prompt_logprobs != null or e.prompt_profs[3] != null) return false;
+     if (e.cur.cuts.items.len > 0) return false; // a paired step would step over a request start
+     if (e.pieces.count == 1 and !e.settings.split) return false; // run takes such a chunk whole
+     if (!takesTwo(start, len, e.share.world, if (marks) |m| m.at else &.{})) return false;
++    if (e.drafter != null and tapsWanted(start, len)) return false; // pairBody takes no taps: such a step runs alone
+     // a resumed step restores its kept state, and the rings' base, after this choice
+     const base = if (from) |r| (e.snaps.get(r.id) orelse return false).bases[0] else e.cur.st.base;
+     return ringsAgree(base, e.cur.st.ring_rows, start, @min(len - start - fw.prefill_rows, fw.prefill_rows));
+ }
+ 
++/// Whether DFlash2 reads taps from a pair at `start` of a `len`-id prompt: either chunk reaches into the drafter's last
++/// window (prefillChunk's rule, dflash.promptRun). A pair wholly before it gives the drafter nothing, as alone.
++pub fn tapsWanted(start: usize, len: usize) bool {
++    return start + 2 * fw.prefill_rows > len -| @as(usize, @intCast(dflash.WIN));
++}
++
+ /// Engine.prefillChunk of two chunks (`part`: both, then the next id): one pass, then each chunk's MTP rows and commit.
+ pub fn prefill(e: *Engine, part: []const u32, start: usize, len: usize, cancel: ?engine.Cancel, marks: ?engine.Marks, split: bool) !?u32 {
+     const ra: usize = fw.prefill_rows;
+     if (len <= start + ra) return error.BadChunk;
+     const rb: usize = @min(len - start - ra, fw.prefill_rows);
+     const pair = if (e.pair) |*p| p else return error.BadChunk;
+-    if (rb < e.share.world or part.len != @min(len - start, ra + rb + 1) or e.drafter != null or e.prompt_logprobs != null) return error.BadChunk;
++    if (rb < e.share.world or part.len != @min(len - start, ra + rb + 1) or e.prompt_logprobs != null) return error.BadChunk;
++    if (e.drafter != null and tapsWanted(start, len)) return error.BadChunk; // pairedAt's tap rule, every rank
+     if (!ringsAgree(e.cur.st.base, e.cur.st.ring_rows, start, rb)) return error.BadChunk; // pairedAt's rule, every rank
+     if (marks) |m| if (start > 0 and std.mem.indexOfScalar(u32, m.at, @intCast(start)) != null) m.call(m.ctx, @intCast(start));
+     e.gate(cancel) catch |err| {
+@@ -90,6 +100,9 @@ pub fn prefill(e: *Engine, part: []const u32, start: usize, len: usize, cancel:
+     fb.prof = null;
+     fa.index_split = split; // the step's choice (TF_GLM_INDEX_SPLIT) for both chunks
+     fb.index_split = split;
++    // beside a drafter both chunks lie before its last window (tapsWanted): no taps, and dr.prompt would ingest nothing
++    fa.taps = null;
++    fb.taps = null;
+     const st = &e.cur.st;
+     try st.ready(e.stream, ra + rb); // one rebase for both chunks, at a as a chunk at a time, before b's view copies it
+     var sb = st.*;
+@@ -120,9 +133,10 @@ pub fn prefill(e: *Engine, part: []const u32, start: usize, len: usize, cancel:
+     return first;
+ }
+ 
+-/// decode._absorb_rows of a chunk: the MTP head over its next ids `nxt` on its final-norm rows `hidden`.
++/// decode._absorb_rows of a chunk: the MTP head over its next ids `nxt` on its final-norm rows `hidden`; none beside a
++/// drafter (prefillChunk's rule: DFlash2 drafts, the target MTP rows are never read).
+ fn mtpRows(e: *Engine, f: *fw.Forward, nxt: []const i32, hidden: u64) !void {
+-    if (!e.mtp or nxt.len == 0) return;
++    if (!e.mtp or e.drafter != null or nxt.len == 0) return;
+     try f.mtpMode(nxt, &.{hidden}, false);
+     try e.cur.st.setMtpLen(e.stream, e.cur.st.mtp_len + nxt.len);
+ }
+@@ -146,6 +160,16 @@ fn uploadIds(pair: *const Pair, e: anytype, ids_a: []const i32, ids_b: []const i
+     try cuda.copy_source.enqueue(e.d, pair.bp.ids, std.mem.sliceAsBytes(ids_b), e.stream);
+ }
+ 
++test "beside a drafter a pair runs only where both chunks end before its last window" {
++    const C = fw.prefill_rows;
++    const W: usize = @intCast(dflash.WIN);
++    try std.testing.expect(!tapsWanted(0, 2 * C + W)); // b ends at the window's first row: nothing tapped
++    try std.testing.expect(tapsWanted(0, 2 * C + W - 1)); // b's last row is in the window
++    try std.testing.expect(tapsWanted(C, 2 * C + W)); // b is the prompt's last chunk
++    try std.testing.expect(!tapsWanted(2 * C, 8 * C));
++    try std.testing.expect(tapsWanted(0, C + min_rows)); // a short prompt: every pair reaches the window
++}
++
+ test "a pair rebases the index rings where a chunk at a time would, so a ring based at chunk 0 pairs from chunk 2" {
+     const C = fw.prefill_rows;
+     try std.testing.expect(ringsAgree(0, 2 * C, 0, C)); // neither rebases
+-- 
+2.43.0
+

@@ -1,0 +1,66 @@
+From 51a6cc8814b20f4ecb6b3f0af9a297a80e2dc675 Mon Sep 17 00:00:00 2001
+From: MaverickKB <17356410+MaverickKB@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 14:18:03 -0400
+Subject: [PATCH 6/7] GLM CUDA: skip native MTP prompt history with DFlash2
+
+Upstream ashhart/TensorFold#4695 (MaverickKB), code only: the PR's
+docs/optimization-ledger.md line is left out (its context does not match
+v1.3.10's ledger). With a DFlash2 drafter loaded the target's MTP head never
+reads its prompt history, so prefillChunk and the batched prompt pass no longer
+run the MTP rows for it; the host tests check mtp_len stays 0 beside a drafter.
+---
+ zig/glm_prompt_host.zig                      | 3 +++
+ zig/src/families/glm/cuda_engine_prefill.zig | 2 +-
+ zig/src/families/glm/cuda_prompts.zig        | 2 +-
+ 3 files changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/zig/glm_prompt_host.zig b/zig/glm_prompt_host.zig
+index 56337098c..3386c2117 100644
+--- a/zig/glm_prompt_host.zig
++++ b/zig/glm_prompt_host.zig
+@@ -152,6 +152,7 @@ test "GLM prompt workflow: multiple passes, nonzero and reused slots retain the
+     const z: [1025]u32 = @splat(93);
+     try pass(&e, &.{.{ .slot = 7, .ids = &a }});
+     try pass(&e, &.{.{ .slot = 11, .ids = &z }});
++    try t.expectEqual(z.len - 1, e.seqs[11].st.mtp_len);
+     try t.expectEqual(@as(u16, 41), held(&e, 7));
+     try t.expectEqual(@as(u16, 93), held(&e, 11));
+     e.seqs[11].st.pos = 0;
+@@ -206,6 +207,8 @@ test "GLM prompt workflow: DFlash context equals ordinary ingest at own offsets
+         for (&dr.states, 0..) |*v, i| v.ring = .{ .ptr = @intFromPtr(&actual[i]) };
+         e.drafter = &dr;
+         try pass(&e, &.{ .{ .slot = 4, .ids = &aa }, .{ .slot = 9, .ids = &bb } });
++        try t.expectEqual(@as(usize, 0), e.seqs[4].st.mtp_len);
++        try t.expectEqual(@as(usize, 0), e.seqs[9].st.mtp_len);
+         var single: [5 * glm.dflash.TAP_ROW]u8 align(8) = @splat(0xa5);
+         dr.taps_prefill = @intFromPtr(&single);
+         for (&dr.states, 0..) |*v, i| v.ring = .{ .ptr = @intFromPtr(&ordinary[i]) };
+diff --git a/zig/src/families/glm/cuda_engine_prefill.zig b/zig/src/families/glm/cuda_engine_prefill.zig
+index c52556b2f..ad002ba6c 100644
+--- a/zig/src/families/glm/cuda_engine_prefill.zig
++++ b/zig/src/families/glm/cuda_engine_prefill.zig
+@@ -94,7 +94,7 @@ pub fn prefillChunk(e: *Engine, part: []const u32, start: usize, len: usize, fro
+     if (last and f.prof != null) std.log.info("glm prof draw rank={d} slot={d} start={d} rows={d} wall_ms={d:.4}", .{ e.share.rank, e.slot, start, rows, prof_mod.Prof.elapsedMs(e.io, draw_started) });
+     if (last) try e.holdPrompt(e.bp.fnormed + (rows - 1) * e.c.hidden * 2);
+     stamp = prof_mod.span(f.prof, e.stream, .mtp);
+-    if (e.mtp) try prompt_solo.mtpRows(e, &f, as_i32);
++    if (e.mtp and e.drafter == null) try prompt_solo.mtpRows(e, &f, as_i32);
+     stamp.end();
+     if (f.prof) |p| p.mark(e.stream, .mtp);
+     stamp = prof_mod.span(f.prof, e.stream, .commit);
+diff --git a/zig/src/families/glm/cuda_prompts.zig b/zig/src/families/glm/cuda_prompts.zig
+index 44aa3696b..3ea7d6a68 100644
+--- a/zig/src/families/glm/cuda_prompts.zig
++++ b/zig/src/families/glm/cuda_prompts.zig
+@@ -54,7 +54,7 @@ pub fn pass(e: anytype, parts: []const engine.Prompt, firsts: []u32, comptime Fo
+     for (parts, segs[0..parts.len]) |p, g| {
+         one[0] = .{ .w = &e.w, .st = g.st, .b = &e.bp };
+         // decode._absorb_rows; the head's pass writes final-norm row 0, which the hold rows above already copied
+-        if (e.mtp and g.rows > 1) {
++        if (e.mtp and e.drafter == null and g.rows > 1) {
+             try f.mtpMode(@ptrCast(p.ids[1..]), &.{e.bp.fnormed + g.row0 * D * 2}, false);
+             try g.st.setMtpLen(e.stream, g.st.mtp_len + g.rows - 1);
+         }
+-- 
+2.43.0
+
