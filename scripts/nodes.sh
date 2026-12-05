@@ -37,6 +37,23 @@ wfn() {
 }
 worker_reachable() { wssh true >/dev/null 2>&1; }
 
+# --- the ranks' shared key (TensorFold 1.3.8+) -----------------------------------------------------------------------
+# Ranks on more than one host refuse to meet without one (rank_auth.zig: RankAuthKeyRequired). RANK_SECRET is made once
+# on this Spark (32 random bytes in base64, mode 600, as `tensorfold serve --help` says), copied to every worker on each
+# start, mounted read-only into every rank at RANK_SECRET_AT and named by TF_RANK_SECRET_FILE (same path on every rank).
+RANK_SECRET="${RANK_SECRET:-$CACHE_DIR/rank.secret}"
+RANK_SECRET_AT=/run/tf-rank-secret
+rank_secret_make() {
+  [[ -s "$RANK_SECRET" ]] && { chmod 600 "$RANK_SECRET"; return 0; }
+  mkdir -p "$(dirname -- "$RANK_SECRET")"
+  (umask 077; head -c 32 /dev/urandom | base64 > "$RANK_SECRET.tmp" && mv -f "$RANK_SECRET.tmp" "$RANK_SECRET")
+}
+# rank_secret_send <file on the worker> <ssh runner...>: the key over the ssh channel, owner-only there too.
+rank_secret_send() {
+  local dest=$1; shift
+  "$@" sh -c "umask 077; cat > $(printf '%q' "$dest.tmp") && chmod 600 $(printf '%q' "$dest.tmp") && mv -f $(printf '%q' "$dest.tmp") $(printf '%q' "$dest")" < "$RANK_SECRET"
+}
+
 # --- the link between the Sparks -------------------------------------------------------------------------------------
 # link_info <peer address>: this node's side of the link to <peer>: "<address> <netdev> <rdma device> <gid index>".
 # The netdev and source address come from the route to the peer; the RDMA device from sysfs; the GID index is the

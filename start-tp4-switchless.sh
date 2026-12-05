@@ -44,6 +44,10 @@ inspect_model
 # carries everything: the ring all-gather relays through neighbours, which a switch does not need, and this engine
 # has no other RoCE path for four ranks.
 ROCE=off
+# ROCE_MESH=on (TensorFold 1.3.10+): on a switch, TF_ROCE=1 lets the engine's own RoCE all-gather run at four ranks
+# (upstream since 1.3.x: "RoCE all-gather: 4 ranks, 2 HCA(s)"); off (default) keeps NCCL for every exchange.
+ROCE_MESH="${ROCE_MESH:-off}"
+[[ "$ROCE_MESH" =~ ^(on|off)$ ]] || fail E_CONFIG 'ROCE_MESH must be on or off.'
 [[ "$FABRIC_EXPECT" == ring || "$ROCE_RING" == off ]] \
   || fail E_CONFIG 'ROCE_RING=on is the ring'"'"'s RoCE relay (engine patch 0108); on a switch NCCL carries every exchange: unset ROCE_RING.'
 # NCCL_COMM_ID's address: this Spark's address on the network every Spark shares, the one its default route leaves
@@ -224,6 +228,7 @@ MANAGED_ENV=' HOME HF_HUB_OFFLINE CUDA_DEVICE_ORDER CUDA_VISIBLE_DEVICES TENSORF
  TENSORFOLD_MEMORY_RESERVE_GIB TF_GLM_DENSE_BITS TF_GLM_HEAD_BITS TF_GLM_CLEAR_THINKING TF_GLM_RANK TF_GLM_WORLD TF_CUDA_DEVICE
  TF_KV_PAGES TF_GLM_CE_EXCHANGE TF_GLM_ABSORB_MMA TF_GLM_W8A8 TF_GLM_HOST_CACHE_GIB TENSORFOLD_PREFILL_SHARE TENSORFOLD_PREFILL_BUDGET TF_PROMPT_CACHE_FIRST
  TF_GLM_KV_SHARD TF_GLM_L2PF TF_EXTRA_EOS TF_THINK_OFF_SPLIT TF_ROCE TF_ROCE_RING TF_ROCE_MAX_KB TF_ROCE_HCA TF_BIN TF_REPO TF_REF TF_GLM_PREFILL_REDUCE
+ TF_RANK_SECRET_FILE
  NCCL_COMM_ID NCCL_SOCKET_IFNAME NCCL_IB_HCA NCCL_IB_GID_INDEX NCCL_MIN_NCHANNELS NCCL_MAX_NCHANNELS NCCL_ALGO NCCL_GRAPH_FILE
  NCCL_CROSS_NIC NCCL_IB_SUBNET_AWARE_ROUTING NCCL_P2P_DISABLE NCCL_SHM_DISABLE NCCL_IB_MERGE_NICS NCCL_IB_SUBNET_PREFIX_LEN
  NCCL_RUNTIME_CONNECT NCCL_CUMEM_ENABLE NCCL_CUMEM_HOST_ENABLE '
@@ -234,8 +239,8 @@ build_env_args() {
     -e "TF_GLM_DENSE_BITS=$(bits "$DENSE")" -e "TF_GLM_HEAD_BITS=$(bits "$HEAD")" -e "TF_GLM_CLEAR_THINKING=$CLEAR_THINKING"
     -e "TF_KV_PAGES=$KV_PAGES" -e "TF_GLM_CE_EXCHANGE=$CE_EXCHANGE" -e "TF_GLM_ABSORB_MMA=$ABSORB_MMA" -e "TF_GLM_W8A8=$W8A8"
     -e "TF_CUDA_DEVICE=0" -e "TF_GLM_WORLD=$TP" -e "NCCL_COMM_ID=$MASTER_ADDR:$NCCL_PORT"
-    -e "TF_GLM_PREFILL_REDUCE=$PREFILL_REDUCE" -e "TF_ROCE=$([[ "$ROCE_RING" == on ]] && echo 1 || echo 0)" -e "TF_ROCE_MAX_KB=$ROCE_MAX_KB"
-    -e "TF_BIN=$TF_BIN" -e "TENSORFOLD_PREFILL_SHARE=$PREFILL_SHARE")
+    -e "TF_GLM_PREFILL_REDUCE=$PREFILL_REDUCE" -e "TF_ROCE=$([[ "$ROCE_RING" == on || "$ROCE_MESH" == on ]] && echo 1 || echo 0)" -e "TF_ROCE_MAX_KB=$ROCE_MAX_KB"
+    -e "TF_BIN=$TF_BIN" -e "TENSORFOLD_PREFILL_SHARE=$PREFILL_SHARE" -e "TF_RANK_SECRET_FILE=$RANK_SECRET_AT")
   [[ -z "$HOST_CACHE_GIB" ]] || ENV_ARGS+=(-e "TF_GLM_HOST_CACHE_GIB=$HOST_CACHE_GIB")
   [[ -z "$PREFILL_BUDGET" ]] || ENV_ARGS+=(-e "TENSORFOLD_PREFILL_BUDGET=$PREFILL_BUDGET")
   # CACHE_FIRST=1: engine patch 0112 sets PROMPT_CACHE_GIB aside before the streams' windows (every rank alike)
@@ -302,10 +307,13 @@ launch() {
   if [[ "$DRY_RUN" != 1 ]]; then
     mkdir -p "$RUN_LOG_DIR" "$CACHE_DIR/home" "$CACHE_DIR/learn"
     ln -sfn -- "$RUN_LOG_DIR" "$LOG_DIR/current"
+    rank_secret_make || fail E_START "Could not make the ranks' key $RANK_SECRET." # TensorFold 1.3.8+ (scripts/nodes.sh)
   fi
   for i in 3 2 1; do
     [[ "$DRY_RUN" == 1 ]] || wssh_n "$i" mkdir -p "${WORKER_CACHE[i]}/home" "${WORKER_STATE[i]}" \
       || fail E_START "Could not create ${WORKER_CACHE[i]} on $(whost "$i")."
+    [[ "$DRY_RUN" == 1 ]] || rank_secret_send "${WORKER_CACHE[i]}/rank.secret" wssh_n "$i" \
+      || fail E_START "Could not place the ranks' key on $(whost "$i")."
     tp4_rank_env "$i"
     tp4_worker_mounts "$i"
     write_worker_env "$i"
@@ -317,6 +325,7 @@ launch() {
     user_args=(); [[ -z "$CONTAINER_USER" ]] || user_args=(--user "$(tp4_container_user "$i")")
     wcmd=(docker run -d --name "$CONTAINER_NAME" --label tf.recipe=glm53-spark --label "tf.patches=$PATCHES_HASH"
       --init --restart=no "${RUN_ARGS[@]}" "${user_args[@]}" "${worker_env[@]}" "${RANK_ENV[@]}" "${WMOUNTS[@]}"
+      -v "${WORKER_CACHE[i]}/rank.secret:$RANK_SECRET_AT:ro"
       --entrypoint "$TF_BIN" "$IMAGE" serve /model "${SERVE_ARGS[@]}")
     if [[ "$DRY_RUN" == 1 ]]; then log "On $(whost "$i"), over ssh:"; plan "${wcmd[@]}"; continue; fi
     wssh_n "$i" "${wcmd[@]}" >/dev/null || { stop_all; fail E_START "Could not start rank $i on $(whost "$i"). Check its Docker and the image."; }
@@ -327,7 +336,7 @@ launch() {
   mounts=(-v "$MODEL_DIR:/model:ro" "${OVERLAY_MOUNT[@]}")
   [[ "$DRAFTER" != dflash2 ]] || mounts+=(-v "$DFLASH2_DIR:/dflash2:ro")
   [[ -z "$TEMPLATE_FILE" ]] || mounts+=(-v "$TEMPLATE_FILE:/templates/chat_template.jinja:ro")
-  mounts+=(-v "$CACHE_DIR:/state" "${RANK_MOUNTS[@]}")
+  mounts+=(-v "$CACHE_DIR:/state" "${RANK_MOUNTS[@]}" -v "$RANK_SECRET:$RANK_SECRET_AT:ro")
   cmd=(docker run -d --name "$CONTAINER_NAME" --label tf.recipe=glm53-spark --label "tf.patches=$PATCHES_HASH"
     --init --restart=no "${RUN_ARGS[@]}" "${user_args[@]}" "${ENV_ARGS[@]}" "${RANK_ENV[@]}" "${mounts[@]}"
     --entrypoint "$TF_BIN" "$IMAGE" serve /model "${SERVE_ARGS[@]}")
