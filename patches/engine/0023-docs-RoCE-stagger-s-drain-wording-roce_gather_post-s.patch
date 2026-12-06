@@ -1,0 +1,92 @@
+From 509eafad5443dcef9620bfbce03af539e33fb384 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sat, 5 Dec 2026 18:35:53 -0400
+Subject: [PATCH 08/10] docs: RoCE stagger's drain wording, roce_gather_post's
+ comment, WFE waits and names
+
+postTarget's comment and TF_ROCE_STAGGER's entry said post() drains every
+write before it returns; drain(h) is one non-blocking ibv_poll_cq reap. They
+now cite what actually bounds the writes: the 2-slot epoch chain and the
+per-HCA throttle (outstanding + peers <= send_depth / 4). roce_gather_post's
+comment covered TP2 only; it serves TF_GLM_GATHER_POST4's wider worlds too.
+TF_CUDA_HOST_WFE's entry lists the top-k gather's draw and ONE_SYNC's single
+wait, and the variable joins docs/environment-names.md.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ docs/environment-names.md       | 1 +
+ docs/environment.md             | 4 ++--
+ zig/kernels/cuda/roce_gather.cu | 3 ++-
+ zig/src/cuda/roce.zig           | 8 ++++++--
+ 4 files changed, 11 insertions(+), 5 deletions(-)
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index bb3a486fc..82927bf33 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -277,6 +277,7 @@ reports the setting's own value, does not count as logging.
+ | `TF_CUDA_CARVEOUT_SOCKET` | release, tool, test | loads |
+ | `TF_CUDA_CARVEOUT_SOURCE` | release, tool, test | other |
+ | `TF_CUDA_DEVICE` | release, tool, test | other |
++| `TF_CUDA_HOST_WFE` | release, tool, test | other |
+ | `TF_CUDA_MEMORY_RECEIPTS` | release, tool, test | logs |
+ | `TF_CUDA_POOL_AFTER_WARMUP` | release, tool, test | other |
+ | `TF_CUDA_PREFILL_TRACE` | release, tool, test | logs |
+diff --git a/docs/environment.md b/docs/environment.md
+index 86a8af533..b44241516 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -85,7 +85,7 @@ Diagnostics quote and escape the supplied text so it cannot create another termi
+ | `TENSORFOLD_UNIFIED_HOST_COUNTS` | Exactly `0` or `1`, checked when the CUDA backend starts. An integrated GPU on Linux admits against `/proc/meminfo` with `1` and against the CUDA pool with `0`; unset, it reads the pool under WSL2 (`WSL_DISTRO_NAME` set) and `/proc/meminfo` otherwise ([Windows](WINDOWS.md)) |
+ | `TF_HEAD_GEOMETRY` | Whole native-size nonnegative geometry count in the head benchmark |
+ | `TF_ROCE_GID_INDEX` | Whole index 0 through 2147483647; unset searches for a RoCE v2 IPv4 GID |
+-| `TF_ROCE_STAGGER` | Exactly `0` or `1`, read when the RoCE all-gather comes up; default off. `1` makes each rank's proxy post a shard to the ranks after it first, wrapping (rank r writes to r + 1 first), instead of every rank writing to rank 0 first; each peer still gets its data then its flag on its own queue pair, and every write completes before the next sequence, so bytes and completion are unchanged. Local to a rank: ranks may differ |
++| `TF_ROCE_STAGGER` | Exactly `0` or `1`, read when the RoCE all-gather comes up; default off. `1` makes each rank's proxy post a shard to the ranks after it first, wrapping (rank r writes to r + 1 first), instead of every rank writing to rank 0 first; each peer still gets its data then its flag on its own queue pair, and the writes in flight are bounded as before (the proxy's per-sequence CQ reap is one non-blocking poll; the 2-slot epoch chain keeps a peer's slot from being rewritten before that peer's kernel has read it, and the per-HCA throttle caps the writes in flight at a quarter of the send queue), so bytes and completion are unchanged. Local to a rank: ranks may differ |
+ | `TF_QWEN35_ATTN_ALL_ROWS` | Qwen3.8 on CUDA: exactly `0` or `1`; unset, empty or `0` keeps the current BF16 decode attention launches. `1` uses the existing rows kernel at every context length and skips the separate partial launch for decode windows wider than one row. The kernel contract compares output bytes against the original dual-launch path |
+ | `TF_QWEN_PDL` | Qwen3.8 on CUDA: exactly `0` or `1`, read once. Unset, the ModelOpt qmmf lanes and the glue kernels launch as programmatic dependent launches on sm_12x GPUs (GB10, RTX 50 series) and plainly on every other GPU; `1` makes them dependent on any sm_90 or newer GPU, `0` makes them plain everywhere. A dependent launch lets a kernel begin (the qmmf lanes load their weights) while the one before it finishes, and it waits for that kernel's output before reading it, so tokens keep their bits |
+ | `TF_QWEN_DECODE_W2` | Qwen3.8-27B on CUDA (sm_120 and newer) with `--kv-cache fp8`: exactly `0` or `1`, read once; unset is `0`. `1` sends a decode window of 6 to 10 rows of one stream over a whole (unpaged) cache of at least 139,264 tokens through `tf_q35_attn_rows8_w2_whole`, a warp a 16-row tile with the keys staged by `cp.async` and two blocks an SM, instead of `tf_q35_attn_rows8_whole`. Every partial bit equals the original kernel's, so tokens are unchanged; MT2's envelope, paged caches, other row counts and shorter caches keep their kernels. |
+@@ -96,7 +96,7 @@ Diagnostics quote and escape the supplied text so it cannot create another termi
+ | `TF_QWEN_LAZY_SAVE` | Qwen 3.5/3.8 on CUDA: exactly `0` or `1`, read once; unset is `0`. `1` leaves a kept prompt state's key/value rows in the whole (unpaged) cache that wrote them: a save copies only the recurrent state, and a restore into the same cache copies only that back. The rows reach the host, into one pinned buffer a conversation's states share as prefixes, before the cache rewrites them or the disk tier reads the state. A save leaves its rows only when a host buffer already has room for them (the cache's own, or a budgeted spare it then takes); otherwise it copies everything as with the switch unset, so no turn pins more than it does today. A conversation's buffer is freed with the last state that reads it. States are charged their full size against `--prompt-cache-gib`, as with the switch unset. Bytes are only moved, so tokens and output are unchanged; paged caches and device-memory saves keep today's path. |
+ | `TF_QWEN_LAZY_SAVE_VERIFY` | With `TF_QWEN_LAZY_SAVE=1`: exactly `0` or `1`, read once; unset is `0`. `1` also copies every lazy save's rows to the host and, at every restore that copied no rows, compares the cache's rows with them piece by piece, logging each difference as `VERIFY:`. A check, slower than either path alone. |
+ | `TF_QWEN35_CHUNK_SOLO` | Qwen 3.5/3.6/3.8 on CUDA: 4096 or 8192 rows a foreground prompt pass while no other stream decodes (a background warm pass keeps 4096); unset, empty or 4096 is off, with main's scratch. Checked when the model loads, with the family's own message |
+-| `TF_CUDA_HOST_WFE` | Exactly `0` or `1`, checked when the CUDA backend starts; default off. `1` on an aarch64 Linux host with FEAT_WFxT parks the RoCE proxy's idle polls and GLM's token readback waits (greedy pick, sampled draws, step broadcast, DFlash2's candidate download) in WFET on the waited word's exclusive monitor, with a 1 ms counter deadline (after a long idle stretch the proxy naps as it does unset); any unexpected driver result hands the wait back to the existing synchronize. Without FEAT_WFxT it logs a warning and waits as unset. Tokens are unchanged |
++| `TF_CUDA_HOST_WFE` | Exactly `0` or `1`, checked when the CUDA backend starts; default off. `1` on an aarch64 Linux host with FEAT_WFxT parks the RoCE proxy's idle polls and GLM's token readback waits (greedy pick, sampled draws including `TF_GLM_SAMPLE_TOPK_GATHER`'s, step broadcast, DFlash2's result downloads: one wait a round with `TF_GLM_DFLASH2_ONE_SYNC=1`) in WFET on the waited word's exclusive monitor, with a 1 ms counter deadline (after a long idle stretch the proxy naps as it does unset); any unexpected driver result hands the wait back to the existing synchronize. Without FEAT_WFxT it logs a warning and waits as unset. Tokens are unchanged |
+ | `TF_GEMMA4_CHUNK_SOLO` | Gemma 4 on CUDA: a multiple of 512 from 512 through 4096; unset, empty or 512 is off. Checked when the model loads, with the family's own message |
+ | `TF_GEMMA4_ARGMAX_GRAPH` | Gemma 4 on CUDA: exactly `0` or `1`; default off. `1` captures a greedy verify round's argmax (the same `tf_round_bf16_argmax` over the same logits) in the target forward's graph, skips the drawn-token download no greedy entry reads, and stages each forward's ids, positions and slots in pinned memory; target tokens keep their bits |
+ | `TF_DRAMA_PREFILL_ROWS` | Drama 3 on CUDA: whole prompt rows a chunk, 1 through 1024; default 1. Checked when the checkpoint opens, with its own message |
+diff --git a/zig/kernels/cuda/roce_gather.cu b/zig/kernels/cuda/roce_gather.cu
+index 29ac7204a..cae4df165 100644
+--- a/zig/kernels/cuda/roce_gather.cu
++++ b/zig/kernels/cuda/roce_gather.cu
+@@ -164,7 +164,8 @@ extern "C" __global__ void __launch_bounds__(512) roce_gather(
+     gather_body<false>(in, out, packs, rank, recv, flags, send, ctrl, slot_bytes, counters, klass, spin_limit, n_hca, world, nullptr, nullptr, nullptr, nullptr, 0, 0);
+ }
+ 
+-// TP2 decode: identical rank sum and post arithmetic after the same stripe flags, without gathered copies.
++// Decode at TP2, or any world with TF_GLM_GATHER_POST4 (`wide`): identical rank sum and post arithmetic after the
++// same stripe flags, without gathered copies.
+ extern "C" __global__ void __launch_bounds__(512) roce_gather_post(
+     const uint4* in, uint4* out, int packs, int rank, char* recv, char* flags, char* send,
+     uint32_t* ctrl, long long slot_bytes, uint32_t* counters, int klass, uint32_t spin_limit, int n_hca, int world,
+diff --git a/zig/src/cuda/roce.zig b/zig/src/cuda/roce.zig
+index 45029c2d8..24d9f02bd 100644
+--- a/zig/src/cuda/roce.zig
++++ b/zig/src/cuda/roce.zig
+@@ -434,8 +434,12 @@ pub const Gather = struct {
+ 
+     /// The `k`th peer post() writes to: rank order without this rank, or with `stagger` the ranks after it, wrapping
+     /// (rank r's first write goes to r + 1, so no rank's port takes every rank's first write at once). Each peer's
+-    /// stripe still carries its data then its flag on its own queue pair, and post() drains every write before it
+-    /// returns, so only the order the doorbells ring across queue pairs differs.
++    /// stripe still carries its data then its flag on its own queue pair, so a flag still lands after its data. What
++    /// bounds the writes in flight is unchanged too: post()'s `drain(h)` is one non-blocking ibv_poll_cq reap, not a
++    /// wait for every write. Safety comes from the 2-slot epoch chain (a peer's slot for sequence n is rewritten only at
++    /// n + 2, which this rank stages after its kernel for n + 1 saw that peer's n + 1 flag, posted after the peer's
++    /// kernel for n had read the slot) and from the per-HCA throttle above (outstanding + peers <= send_depth / 4
++    /// before a stripe posts). Only the order the doorbells ring across queue pairs differs.
+     pub fn postTarget(rank: usize, world: usize, k: usize, stagger: bool) usize {
+         return if (stagger) (rank + 1 + k) % world else senderOf(rank, k);
+     }
+-- 
+2.43.0
+

@@ -1,0 +1,109 @@
+From fba805e4e01b522db2c5d6dfd5e98ed4d2f8d2b2 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sat, 5 Dec 2026 18:35:53 -0400
+Subject: [PATCH 05/10] glm cuda: one rank fingerprint layout (27) for
+ gather_post4, dflash2_one_sync and sample_topk_gather; explicit pad
+
+xchg4 (25/26) and topk (25) each bumped Fingerprint.layout. The combined
+struct is layout 27 (24 plus the three opt-in fields): dflash2_one_sync after
+draft_split, gather_post4 then sample_topk_gather after gather_post. The 37
+u32 words before capacity left 4 bytes of implicit padding; it is now an
+explicit pad: u32 = 0, and a comptime check refuses any implicit padding, so
+every byte the ranks compare on the wire is written. gather_post4 stays out of
+the agreement at world 2 (xchg4's rule). Tests: layout/offsets, deterministic
+bytes over differently-poisoned memory, each new field named on a 4-rank
+mismatch; sample_topk_gather added to the every-field mismatch test.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../families/glm/cuda_rank_settings_test.zig  | 36 +++++++++++++++++++
+ zig/src/families/glm/cuda_ranks.zig           |  8 +++++
+ zig/src/families/glm/cuda_ranks_test.zig      |  2 +-
+ 3 files changed, 45 insertions(+), 1 deletion(-)
+
+diff --git a/zig/src/families/glm/cuda_rank_settings_test.zig b/zig/src/families/glm/cuda_rank_settings_test.zig
+index 7452c1d34..93e636d8c 100644
+--- a/zig/src/families/glm/cuda_rank_settings_test.zig
++++ b/zig/src/families/glm/cuda_rank_settings_test.zig
+@@ -180,3 +180,39 @@ test "TF_GLM_SAMPLE_TOPK_GATHER: off by default, 0 or 1, and every rank must agr
+     for (&all, 0..) |*f, r| f.* = Fingerprint.of(4, r, on, 8192, true, @splat(0), @splat(0), @splat(0));
+     try std.testing.expect(mismatch(&all) == null);
+ }
++
++test "GLM fingerprint layout 27: the three opt-in fields in one order, no implicit padding, deterministic wire bytes" {
++    try std.testing.expectEqual(@as(u32, 27), Fingerprint.of(2, 0, .{}, 8192, true, @splat(0), @splat(0), @splat(0)).layout);
++    // dflash2_one_sync after draft_split; gather_post4 then sample_topk_gather after gather_post; pad before capacity
++    try std.testing.expect(@offsetOf(Fingerprint, "dflash2_one_sync") == @offsetOf(Fingerprint, "draft_split") + 4);
++    try std.testing.expect(@offsetOf(Fingerprint, "gather_post4") == @offsetOf(Fingerprint, "gather_post") + 4);
++    try std.testing.expect(@offsetOf(Fingerprint, "sample_topk_gather") == @offsetOf(Fingerprint, "gather_post4") + 4);
++    try std.testing.expect(@offsetOf(Fingerprint, "pad") == @offsetOf(Fingerprint, "bits") + 4);
++    try std.testing.expect(@offsetOf(Fingerprint, "capacity") == @offsetOf(Fingerprint, "pad") + 4);
++    var sum: usize = 0;
++    inline for (@typeInfo(Fingerprint).@"struct".field_types) |ft| sum += @sizeOf(ft);
++    try std.testing.expectEqual(sum, @sizeOf(Fingerprint));
++    // two builds over memory holding different garbage give identical bytes: nothing on the wire is left unwritten
++    const all: Settings = .{ .gather_post4 = true, .dflash2_one_sync = true, .sample_topk_gather = true };
++    var a: Fingerprint = undefined;
++    var b: Fingerprint = undefined;
++    @memset(std.mem.asBytes(&a), 0xAA);
++    @memset(std.mem.asBytes(&b), 0x55);
++    a = Fingerprint.of(4, 1, all, 8192, true, @splat(1), @splat(2), @splat(3));
++    b = Fingerprint.of(4, 1, all, 8192, true, @splat(1), @splat(2), @splat(3));
++    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&a), std.mem.asBytes(&b));
++    try std.testing.expectEqual(@as(u32, 0), a.pad);
++    try std.testing.expectEqual(@as(u32, 1), a.gather_post4);
++    try std.testing.expectEqual(@as(u32, 1), a.dflash2_one_sync);
++    try std.testing.expectEqual(@as(u32, 1), a.sample_topk_gather);
++    // world 2 keeps xchg4's rule: gather_post4 is not part of the agreement there
++    try std.testing.expectEqual(@as(u32, 0), Fingerprint.of(2, 1, all, 8192, true, @splat(1), @splat(2), @splat(3)).gather_post4);
++    // each of the three, set on one rank of four, names itself
++    inline for (.{ "gather_post4", "dflash2_one_sync", "sample_topk_gather" }) |name| {
++        var one: Settings = .{};
++        @field(one, name) = true;
++        var four: [4]Fingerprint = undefined;
++        for (&four, 0..) |*f, r| f.* = Fingerprint.of(4, r, if (r == 3) one else .{}, 8192, true, @splat(0), @splat(0), @splat(0));
++        try std.testing.expectEqual(Mismatch{ .field = @field(Fingerprint.Field, name), .rank = 3 }, mismatch(&four).?);
++    }
++}
+diff --git a/zig/src/families/glm/cuda_ranks.zig b/zig/src/families/glm/cuda_ranks.zig
+index b41c82665..508d9f6b6 100644
+--- a/zig/src/families/glm/cuda_ranks.zig
++++ b/zig/src/families/glm/cuda_ranks.zig
+@@ -291,6 +291,7 @@ pub const Fingerprint = extern struct {
+     gather_post4: u32 = 0, // TF_GLM_GATHER_POST4=1 at three ranks or more: every rank posts in the gather tail alike
+     sample_topk_gather: u32 = 0, // TF_GLM_SAMPLE_TOPK_GATHER: a sampled row's collective (all-gather or broadcasts) is every rank's
+     bits: u32 = 16 << 8 | 16, // TF_GLM_DENSE_BITS << 8 | TF_GLM_HEAD_BITS: every rank's matmuls read the same codes
++    pad: u32 = 0, // 37 u32 words above: capacity's 8-byte alignment as an explicit zero, so the wire bytes are all written
+     capacity: u64, // tokens a sequence holds
+     heat_high: f64, // the heat bands in degrees (0 and 0: off): every rank must wait alike
+     heat_low: f64,
+@@ -299,6 +300,13 @@ pub const Fingerprint = extern struct {
+     program: [32]u8, // sha256 of this executable
+     checkpoint: [64]u8, // hex digest of the checkpoint's metadata and every shard byte, through the digest cache
+ 
++    comptime {
++        // No implicit padding: every byte the communicator carries is a field `of` writes (pad included).
++        var sum: usize = 0;
++        for (@typeInfo(Fingerprint).@"struct".field_types) |ft| sum += @sizeOf(ft);
++        if (sum != @sizeOf(Fingerprint)) @compileError("Fingerprint has implicit padding: add an explicit pad field");
++    }
++
+     pub const Field = enum {
+         layout,
+         rank,
+diff --git a/zig/src/families/glm/cuda_ranks_test.zig b/zig/src/families/glm/cuda_ranks_test.zig
+index 271a64bfe..93d0ce8d2 100644
+--- a/zig/src/families/glm/cuda_ranks_test.zig
++++ b/zig/src/families/glm/cuda_ranks_test.zig
+@@ -199,7 +199,7 @@ test "every media limit is part of the ranks' agreement" {
+ test "every scheduling and identity field that differs stops the ranks" {
+     const zero = Fingerprint.of(2, 0, .{}, 8192, true, @splat(0), @splat(0), hashBytes("/same"));
+     const one = Fingerprint.of(2, 1, .{}, 8192, true, @splat(0), @splat(0), hashBytes("/same"));
+-    inline for (.{ "layout", "world", "rank", "pages", "split", "kda_wide", "kda_pad", "kv_live_half", "pieces", "solo", "keep_seqs", "pair", "layers", "mtp", "vision", "video_tokens", "max_images", "max_videos", "max_frames", "roce_multi", "roce_wide", "draft_split", "dflash2_one_sync", "gather_post4", "kv_host", "capacity", "heat_high", "heat_low", "kv_host_gib" }) |name| {
++    inline for (.{ "layout", "world", "rank", "pages", "split", "kda_wide", "kda_pad", "kv_live_half", "pieces", "solo", "keep_seqs", "pair", "layers", "mtp", "vision", "video_tokens", "max_images", "max_videos", "max_frames", "roce_multi", "roce_wide", "draft_split", "dflash2_one_sync", "gather_post4", "sample_topk_gather", "kv_host", "capacity", "heat_high", "heat_low", "kv_host_gib" }) |name| {
+         var all = [_]Fingerprint{ zero, one };
+         @field(all[1], name) += 1;
+         try std.testing.expectEqual(@field(Fingerprint.Field, name), mismatch(&all).?.field);
+-- 
+2.43.0
+

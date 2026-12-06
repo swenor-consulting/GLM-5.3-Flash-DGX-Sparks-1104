@@ -1,0 +1,797 @@
+From 6243201fc3cb3d2a258b32b7b04ea2191e4d1a14 Mon Sep 17 00:00:00 2001
+From: "Hestia (for Chris Swenor)" <x@x>
+Date: Sat, 5 Dec 2026 17:54:26 -0400
+Subject: [PATCH 01/10] glm cuda: opt-in fused RoCE gather + post at three
+ ranks or more (TF_GLM_GATHER_POST4), staggered RoCE posts (TF_ROCE_STAGGER)
+
+TF_GLM_GATHER_POST4=1 (default off, in the ranks' fingerprint and the lane-cost
+identity) lets Gather.gatherPost take a decode window's fold and HC post / residual
+add in the gather tail at world > 2. roce_gather_post's new world != 2 branch adds
+every rank's FP32 partial rank 0 first (this rank's from `in`, each peer's from its
+receive slot), the same order and the same IEEE adds as glm_glue::ranks8 in
+tf_glm_hc_post / tf_glm_residual_add, then the shared post tail, so the bytes match
+the separate path. World 2 keeps its existing branch and launch unchanged.
+
+TF_ROCE_STAGGER=1 (default off, per rank) makes the proxy post each stripe to the
+ranks after this one first, wrapping, instead of rank 0 first on every rank. Each
+peer's data+flag chain, the throttle and the drain before the next sequence are
+unchanged.
+
+Tests: GLM TP4 gather/post contract cases (ranks 0, 2, 3; 1 and 2 stripes; the
+own-shard-twice control) beside the TP2 ones; host ABI test of the world-4 launch;
+rank agreement, strict env, stagger order.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ docs/environment-names.md                     |  2 +
+ docs/environment.md                           |  2 +
+ docs/recipes/glm-5.3-flash-cuda.md            |  2 +
+ zig/glm_image_cache_host.zig                  |  5 ++
+ zig/kernels/cuda/roce_gather.cu               | 30 +++++++++
+ zig/src/cuda/roce.zig                         | 43 ++++++++++--
+ zig/src/cuda/roce_launch.zig                  |  2 +
+ zig/src/cuda/roce_post_test.zig               | 39 +++++++++++
+ zig/src/families/glm/cuda_boundary.zig        |  5 +-
+ zig/src/families/glm/cuda_decode_settings.zig |  8 +++
+ zig/src/families/glm/cuda_engine.zig          |  2 +-
+ zig/src/families/glm/cuda_env_test.zig        |  1 +
+ zig/src/families/glm/cuda_forward.zig         |  2 +-
+ zig/src/families/glm/cuda_lane_costs.zig      |  5 +-
+ .../families/glm/cuda_rank_settings_test.zig  | 30 +++++++++
+ zig/src/families/glm/cuda_ranks.zig           |  9 ++-
+ zig/src/families/glm/cuda_ranks_test.zig      |  2 +-
+ zig/src/platform/environment.zig              |  2 +
+ zig/src/platform/environment_valid_cases.zig  |  2 +
+ zig/tests/cuda/contract_glm_decode_host.zig   | 31 +++++++--
+ zig/tests/cuda/contract_glm_gather_post.zig   | 66 ++++++++++++-------
+ 21 files changed, 247 insertions(+), 43 deletions(-)
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index fafc69de0..f3bf8e1f6 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -604,6 +604,7 @@ reports the setting's own value, does not count as logging.
+ | `TF_GLM_DSEL` | release, tool, test | other |
+ | `TF_GLM_EXPERT_FORM` | release, tool, test | other |
+ | `TF_GLM_GATHER_POST` | release, tool, test | other |
++| `TF_GLM_GATHER_POST4` | release, tool, test | other |
+ | `TF_GLM_GRAPHS` | release, tool, test | other |
+ | `TF_GLM_HEAD_BITS` | release, tool, test | other |
+ | `TF_GLM_HOST_CACHE` | release, tool, test | other |
+@@ -793,6 +794,7 @@ reports the setting's own value, does not count as logging.
+ | `TF_ROCE_GID_INDEX` | release, tool, test | other |
+ | `TF_ROCE_HCA` | release, tool, test | other |
+ | `TF_ROCE_MAX_KB` | release, tool, test | other |
++| `TF_ROCE_STAGGER` | release, tool, test | other |
+ | `TF_ROUND_LOG` | release, tool, test | logs |
+ | `TF_SHARED_PRICE_LOG` | release, tool, test | logs |
+ | `TF_SLIDE_AUTO` | release, tool, test | learns |
+diff --git a/docs/environment.md b/docs/environment.md
+index 444d89c7d..d24cdc2be 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -85,6 +85,7 @@ Diagnostics quote and escape the supplied text so it cannot create another termi
+ | `TENSORFOLD_UNIFIED_HOST_COUNTS` | Exactly `0` or `1`, checked when the CUDA backend starts. An integrated GPU on Linux admits against `/proc/meminfo` with `1` and against the CUDA pool with `0`; unset, it reads the pool under WSL2 (`WSL_DISTRO_NAME` set) and `/proc/meminfo` otherwise ([Windows](WINDOWS.md)) |
+ | `TF_HEAD_GEOMETRY` | Whole native-size nonnegative geometry count in the head benchmark |
+ | `TF_ROCE_GID_INDEX` | Whole index 0 through 2147483647; unset searches for a RoCE v2 IPv4 GID |
++| `TF_ROCE_STAGGER` | Exactly `0` or `1`, read when the RoCE all-gather comes up; default off. `1` makes each rank's proxy post a shard to the ranks after it first, wrapping (rank r writes to r + 1 first), instead of every rank writing to rank 0 first; each peer still gets its data then its flag on its own queue pair, and every write completes before the next sequence, so bytes and completion are unchanged. Local to a rank: ranks may differ |
+ | `TF_QWEN35_ATTN_ALL_ROWS` | Qwen3.8 on CUDA: exactly `0` or `1`; unset, empty or `0` keeps the current BF16 decode attention launches. `1` uses the existing rows kernel at every context length and skips the separate partial launch for decode windows wider than one row. The kernel contract compares output bytes against the original dual-launch path |
+ | `TF_QWEN_PDL` | Qwen3.8 on CUDA: exactly `0` or `1`, read once. Unset, the ModelOpt qmmf lanes and the glue kernels launch as programmatic dependent launches on sm_12x GPUs (GB10, RTX 50 series) and plainly on every other GPU; `1` makes them dependent on any sm_90 or newer GPU, `0` makes them plain everywhere. A dependent launch lets a kernel begin (the qmmf lanes load their weights) while the one before it finishes, and it waits for that kernel's output before reading it, so tokens keep their bits |
+ | `TF_QWEN_DECODE_W2` | Qwen3.8-27B on CUDA (sm_120 and newer) with `--kv-cache fp8`: exactly `0` or `1`, read once; unset is `0`. `1` sends a decode window of 6 to 10 rows of one stream over a whole (unpaged) cache of at least 139,264 tokens through `tf_q35_attn_rows8_w2_whole`, a warp a 16-row tile with the keys staged by `cp.async` and two blocks an SM, instead of `tf_q35_attn_rows8_whole`. Every partial bit equals the original kernel's, so tokens are unchanged; MT2's envelope, paged caches, other row counts and shorter caches keep their kernels. |
+@@ -112,6 +113,7 @@ Diagnostics quote and escape the supplied text so it cannot create another termi
+ | `TF_GLM_DSEL` | Exactly `0` or `1`; default on (a GLM decode window's DSA select runs on many CTAs; 0 keeps one CTA a row) |
+ | `TF_GLM_GRAPHS` | Exactly `0` or `1`; default off (GLM verify windows replay as CUDA graphs); set on every rank |
+ | `TF_GLM_DSCORES` | Exactly `0` or `1`; default on (a GLM decode window's DSA index scores run on glm_index_scores; 0 keeps tf_glm_scores) |
++| `TF_GLM_GATHER_POST4` | Exactly `0` or `1`; default off. With `TF_ROCE=1` at three ranks or more (and `TF_GLM_GATHER_POST` on, its default), a decode window's RoCE gather adds every rank's FP32 partial rank 0 first, as `hc_post` and `residual_add` add the gathered slots, and posts in the gather tail, skipping the gathered copies and the separate post launch; the same bytes. Two ranks fold in the tail either way. Part of the ranks' agreement and the lane-cost identity |
+ | `TF_GLM_MOE_DIRECT` | Exactly `0` or `1`; default off. On, a GLM decode window's EXL3 experts read the top-k kernel's flat picks and leave their slot rows in place, summed with the shared expert's row by one kernel: no row copies and no slot write, the same bytes (#3570) |
+ | `TF_GLM_DFLASH2_LOG` | Whole unsigned 64-bit count of DFlash2 rounds whose drafts are logged; default 0 |
+ | `TF_GLM_DRAFT_CONFIDENCE` | Finite number 0 through 1 where a DFlash2 chain's chance product stops it; default 0.7 on CUDA, 0.5 on Metal |
+diff --git a/docs/recipes/glm-5.3-flash-cuda.md b/docs/recipes/glm-5.3-flash-cuda.md
+index 61810f1e1..379228f66 100644
+--- a/docs/recipes/glm-5.3-flash-cuda.md
++++ b/docs/recipes/glm-5.3-flash-cuda.md
+@@ -354,6 +354,8 @@ for the independent FP64, fused/wide and replay checks, and the complete CUDA ke
+ 
+ `TF_GLM_GATHER_POST=1` (default) lets a two-rank RoCE gather fold its FP32 shards rank 0 first and run HC post, or the DSA-only residual add, in the gather tail. The BF16 branch conversion and HC multiply/FMA order match the separate kernels. Decode windows up to 32 rows use this path; prefill, NCCL-only collectives, other rank counts and older images without `roce_gather_post` retain the separate post. Set `TF_GLM_GATHER_POST=0` on every rank to compare them. The switch participates in rank agreement and the lane-cost cache identity.
+ 
++`TF_GLM_GATHER_POST4=1` (default off; every rank alike) extends the fold to three ranks or more on the `TF_ROCE=1` gather: the tail adds the world's partials in rank order, this rank's from its input and each peer's from its receive slot, with the separate kernels' FP32 additions in the same order, then the same post. `TF_ROCE_STAGGER=1` (default off, per rank) makes each rank's proxy write to the ranks after it first instead of every rank starting with rank 0. Run the `GLM TP4` replacement contracts with the TP2 ones before qualifying either on four ranks.
++
+ Before performance qualification, build the CUDA runner with the release nvcc, run the `GLM TP2` replacement contracts and their own-shard-twice controls, and inspect the pending `roce_gather_post` resource record. The contracts seed the real gather protocol on one GPU; they do not replace a two-machine RoCE run. Compare exact tokens for code and chat, one and two streams, with the same checkpoint, prompts, seeds and cache state on both ranks.
+ 
+ 
+diff --git a/zig/glm_image_cache_host.zig b/zig/glm_image_cache_host.zig
+index 691a8bcec..8c94b2091 100644
+--- a/zig/glm_image_cache_host.zig
++++ b/zig/glm_image_cache_host.zig
+@@ -506,6 +506,7 @@ test "GLM exchange: no group skips settings and installed groups keep the gather
+     e.collective = backend.collective();
+     const raw = e.exchange().nccl;
+     try t.expect(raw.gather_post == null);
++    try t.expect(!raw.gather_post_wide);
+     try t.expect(raw.lib == &lib);
+     try t.expect(raw.comm == null);
+     try t.expect(raw.collective.?.ptr == e.collective.ptr);
+@@ -515,6 +516,10 @@ test "GLM exchange: no group skips settings and installed groups keep the gather
+     e.group = &group;
+     e.settings = .{};
+     try t.expect(e.exchange().nccl.gather_post == &gather);
++    try t.expect(!e.exchange().nccl.gather_post_wide);
++    e.settings.gather_post4 = true;
++    try t.expect(e.exchange().nccl.gather_post_wide);
++    e.settings.gather_post4 = false;
+     e.settings.gather_post = false;
+     try t.expect(e.exchange().nccl.gather_post == null);
+     e.settings.gather_post = true;
+diff --git a/zig/kernels/cuda/roce_gather.cu b/zig/kernels/cuda/roce_gather.cu
+index 054c20f29..29ac7204a 100644
+--- a/zig/kernels/cuda/roce_gather.cu
++++ b/zig/kernels/cuda/roce_gather.cu
+@@ -98,6 +98,36 @@ __device__ __forceinline__ void gather_body(
+                     (out + (long long)r * packs)[i] = ld_relaxed_sys4(theirs + i);
+                 }
+             }
++        } else if (world != 2) {
++            // TF_GLM_GATHER_POST4: every rank's partial added rank 0 first, as glm_glue::ranks8 adds the gathered
++            // slots for hc_post and residual_add, so every rank posts the same bytes as the separate kernels.
++            const uint4* slots = reinterpret_cast<const uint4*>(recv + (long long)slot * peers * slot_bytes);
++            const long long peer_packs = slot_bytes / 16;
++            for (int i = at * 8; i < packs * 4; i += stride * 8) {
++                float branch[8];
++                for (int r = 0; r < world; ++r) {
++                    float v[8];
++                    if (r == rank) {
++                        glm_glue::ld8(reinterpret_cast<const float*>(in) + i, v);
++                    } else {
++                        const uint4* theirs = slots + (long long)(r < rank ? r : r - 1) * peer_packs;
++                        const uint4 u = ld_relaxed_sys4(theirs + i / 4), w = ld_relaxed_sys4(theirs + i / 4 + 1);
++                        v[0] = __uint_as_float(u.x), v[1] = __uint_as_float(u.y);
++                        v[2] = __uint_as_float(u.z), v[3] = __uint_as_float(u.w);
++                        v[4] = __uint_as_float(w.x), v[5] = __uint_as_float(w.y);
++                        v[6] = __uint_as_float(w.z), v[7] = __uint_as_float(w.w);
++                    }
++                    for (int j = 0; j < 8; ++j) branch[j] = r == 0 ? v[j] : __fadd_rn(branch[j], v[j]);
++                }
++                if (hc) {
++                    glm_glue::hc_post_tail(x, xout, post, comb, d, i / d, i % d, branch);
++                } else {
++                    float value[8];
++                    glm_glue::ld8(x + i, value);
++                    for (int j = 0; j < 8; ++j) value[j] = __fadd_rn(value[j], glm_triton::rbf(branch[j]));
++                    glm_glue::st8(xout + i, value);
++                }
++            }
+         } else {
+             const uint4* peer = reinterpret_cast<const uint4*>(recv + (long long)slot * slot_bytes);
+             for (int i = at * 8; i < packs * 4; i += stride * 8) {
+diff --git a/zig/src/cuda/roce.zig b/zig/src/cuda/roce.zig
+index 0f28315ec..20683f5e4 100644
+--- a/zig/src/cuda/roce.zig
++++ b/zig/src/cuda/roce.zig
+@@ -106,6 +106,7 @@ pub const Gather = struct {
+     thread: ?std.Thread = null,
+     err: [256]u8 = @splat(0),
+     gathers: u64 = 0,
++    stagger: bool = false, // TF_ROCE_STAGGER=1: post() starts each rank's peers after itself (staggered), not at rank 0
+ 
+     /// Every rank's exchange, or null on every rank (a rank with no RDMA path to a peer fails the probe).
+     pub fn init(gpa: std.mem.Allocator, io: std.Io, d: *const Driver, group: *const tp_group.Group, s: Stream, want: bool, max_bytes: usize) !?*Gather {
+@@ -195,6 +196,7 @@ pub const Gather = struct {
+ 
+     fn setup(g: *Gather, gpa: std.mem.Allocator, io: std.Io, d: *const Driver, rank: u8, world: u8, max_bytes: usize) !void {
+         g.* = .{ .gpa = gpa, .d = d, .lib = undefined, .api = undefined, .rank = rank, .world = world, .layout = .of(max_bytes, world), .region = undefined, .region_dev = 0, .counters = undefined, .module = undefined, .f = undefined, .max_bytes = max_bytes };
++        g.stagger = try platform.environment.read(bool, "TF_ROCE_STAGGER", false);
+         g.lib = platform.DynLib.open("libibverbs.so.1") catch return platform.optional_libraries.unavailable(.verbs);
+         errdefer g.lib.close();
+         const info = @typeInfo(verbs.Api).@"struct";
+@@ -406,7 +408,8 @@ pub const Gather = struct {
+             var n = packs / g.plan.stripes;
+             if (s < packs % g.plan.stripes) n += 1;
+             const bytes: u32 = n * 16;
+-            for (0..g.world) |r| if (r != g.rank) {
++            for (0..g.world - 1) |k| {
++                const r = postTarget(g.rank, g.world, k, g.stagger);
+                 const p = peerIndex(g.rank, r);
+                 const me = peerIndex(r, g.rank);
+                 const x = &g.hcas[g.plan.pairs[r].mine[s]];
+@@ -422,12 +425,20 @@ pub const Gather = struct {
+                     return error.ProxyFailed;
+                 }
+                 x.outstanding += 1;
+-            };
++            }
+             offset += bytes;
+         }
+         for (0..g.n_hca) |h| try g.drain(h);
+     }
+ 
++    /// The `k`th peer post() writes to: rank order without this rank, or with `stagger` the ranks after it, wrapping
++    /// (rank r's first write goes to r + 1, so no rank's port takes every rank's first write at once). Each peer's
++    /// stripe still carries its data then its flag on its own queue pair, and post() drains every write before it
++    /// returns, so only the order the doorbells ring across queue pairs differs.
++    pub fn postTarget(rank: usize, world: usize, k: usize, stagger: bool) usize {
++        return if (stagger) (rank + 1 + k) % world else senderOf(rank, k);
++    }
++
+     /// The proxy: spins on the doorbell and posts each sequence in order (a missed one from its slot's size).
+     fn proxy(g: *Gather) void {
+         const c = g.ctrl();
+@@ -483,9 +494,10 @@ pub const Gather = struct {
+         return @import("roce_launch.zig").gather(g, stream, send, recv, bytes, null);
+     }
+ 
+-    /// TP2's rank fold and residual/HC post after the stripe flags; false keeps the ordinary gather and post.
++    /// TP2's rank fold and residual/HC post after the stripe flags (any world when `p.wide`, TF_GLM_GATHER_POST4: the
++    /// world's partials added rank 0 first, as hc_post adds them); false keeps the ordinary gather and post.
+     pub fn gatherPost(g: *Gather, stream: abi.Stream, send: abi.DevicePtr, recv: abi.DevicePtr, p: @import("roce_launch.zig").Post) !bool {
+-        if (g.post_fn == null or g.world != 2) return false;
++        if (g.post_fn == null or (g.world != 2 and !p.wide)) return false;
+         try p.validate();
+         if (!g.fits(p.bytes())) return false;
+         try @import("roce_launch.zig").gather(g, stream, send, recv, p.bytes(), p);
+@@ -576,6 +588,29 @@ test "RoCE gather: four ranks' slots and flags never overlap and sit in the send
+     try std.testing.expect(@sizeOf(Blob) % 8 == 0);
+ }
+ 
++test "RoCE gather: TF_ROCE_STAGGER's post order visits every peer once, and off keeps rank order" {
++    for ([_]usize{ 2, 3, 4, 8 }) |world| for (0..world) |rank| {
++        var seen: [max_world]bool = @splat(false);
++        for (0..world - 1) |k| {
++            // off: the order post() always used, every rank but this one from rank 0 up
++            const plain = Gather.postTarget(rank, world, k, false);
++            try std.testing.expectEqual(if (k < rank) k else k + 1, plain);
++            const r = Gather.postTarget(rank, world, k, true);
++            try std.testing.expect(r != rank and r < world and !seen[r]);
++            seen[r] = true;
++        }
++    };
++    // four ranks: each rank's first write goes to a different rank, none of them rank 0's port all at once
++    var first: [4]bool = @splat(false);
++    for (0..4) |rank| {
++        const r = Gather.postTarget(rank, 4, 0, true);
++        try std.testing.expect(!first[r]);
++        first[r] = true;
++    }
++    // two ranks: one peer, the same order either way
++    for (0..2) |rank| try std.testing.expectEqual(Gather.postTarget(rank, 2, 0, false), Gather.postTarget(rank, 2, 0, true));
++}
++
+ test {
+     _ = @import("roce_post_test.zig");
+ }
+diff --git a/zig/src/cuda/roce_launch.zig b/zig/src/cuda/roce_launch.zig
+index 2aed867b6..8dc05fcf3 100644
+--- a/zig/src/cuda/roce_launch.zig
++++ b/zig/src/cuda/roce_launch.zig
+@@ -12,6 +12,8 @@ pub const Post = struct {
+     rows: usize,
+     dims: usize,
+     hc: bool,
++    /// TF_GLM_GATHER_POST4=1: three ranks or more fold too (every rank's partial rank 0 first); not a kernel argument.
++    wide: bool = false,
+ 
+     pub fn bytes(p: Post) usize {
+         return p.rows * p.dims * 4;
+diff --git a/zig/src/cuda/roce_post_test.zig b/zig/src/cuda/roce_post_test.zig
+index 09603042d..e8f4f31d9 100644
+--- a/zig/src/cuda/roce_post_test.zig
++++ b/zig/src/cuda/roce_post_test.zig
+@@ -84,6 +84,45 @@ test "GLM gather post: old images, non-TP2 groups and oversize calls leave the o
+     try t.expectEqual(@as(u64, 0), g.gathers);
+ }
+ 
++test "GLM gather post: TF_GLM_GATHER_POST4 folds four ranks in the tail with the gather's own fourteen arguments" {
++    var d: Driver = .{ .lib = undefined, .api = undefined, .func_name = null };
++    d.api.cuLaunchKernel = Seen.launch;
++    var g = gather(&d);
++    g.world = 4;
++    g.rank = 2;
++    g.layout = Layout.of(65536, 4);
++    const s: Stream = .{ .d = &d, .handle = null };
++    var p: post.Post = .{ .x = 0x40000, .out = 0x40000, .post = 0x50000, .comb = 0x60000, .rows = 2, .dims = 6144, .hc = true };
++    Seen.calls = 0;
++    // without the switch four ranks keep the separate post, nothing launched
++    try t.expect(!try g.gatherPost(s.handle, 0x70000, 0x80000, p));
++    try t.expectEqual(@as(usize, 0), Seen.calls);
++    try g.gather(s.handle, 0x70000, 0x80000, p.bytes());
++    const frozen = [_]u64{ 0x70000, 0x80000, 3072, 2, 0x100000 + g.layout.recv, 0x100000 + g.layout.flags, 0x100000 + g.layout.send, 0x100000 + g.layout.ctrl, g.layout.slot_bytes, 0x20000, 2, 100_000_000, 2, 4 };
++    try t.expectEqualSlices(u64, &frozen, Seen.args[0..14]);
++    p.wide = true;
++    try t.expect(try g.gatherPost(s.handle, 0x70000, 0x80000, p));
++    try t.expectEqual(@as(usize, 2), Seen.f);
++    try t.expectEqualSlices(u64, &frozen, Seen.args[0..14]);
++    try t.expectEqualSlices(u64, &.{ 0x40000, 0x40000, 0x50000, 0x60000, 6144, 1 }, Seen.args[14..20]);
++    try t.expectEqual(@as(usize, 2), Seen.calls);
++    // the same refusals as two ranks: an old image, an oversize shard
++    const f = g.post_fn;
++    g.post_fn = null;
++    try t.expect(!try g.gatherPost(s.handle, 0x70000, 0x80000, p));
++    g.post_fn = f;
++    p.rows = 32;
++    try t.expect(!try g.gatherPost(s.handle, 0x70000, 0x80000, p));
++    try t.expectEqual(@as(usize, 2), Seen.calls);
++    // two ranks launch the two-rank tail whether or not the switch is set
++    g.world = 2;
++    g.rank = 1;
++    g.layout = Layout.of(65536, 2);
++    p.rows = 2;
++    try t.expect(try g.gatherPost(s.handle, 0x70000, 0x80000, p));
++    try t.expectEqual(@as(u64, 2), Seen.args[13]);
++}
++
+ test "GLM gather post: malformed post geometry refuses before any launch or division" {
+     var d: Driver = .{ .lib = undefined, .api = undefined, .func_name = null };
+     var g = gather(&d);
+diff --git a/zig/src/families/glm/cuda_boundary.zig b/zig/src/families/glm/cuda_boundary.zig
+index 195322119..c9f5b666e 100644
+--- a/zig/src/families/glm/cuda_boundary.zig
++++ b/zig/src/families/glm/cuda_boundary.zig
+@@ -37,7 +37,8 @@ test "GLM owes a rank_fold over its tensor group" {
+     try std.testing.expectEqual(contract.Contract.rank_fold, owes.contract);
+ }
+ 
+-/// True when the gather completed the identical post in its tail; otherwise the caller runs its old post.
++/// True when the gather completed the identical post in its tail; otherwise the caller runs its old post. Two ranks
++/// fold there by default; three or more only with TF_GLM_GATHER_POST4=1 (the same rank 0 first sum as hcPost's).
+ pub fn resolvePost(f: *const Forward, rows: usize) !bool {
+     if (f.ranks.len == 1 and !f.ranks[0].b.prefill and rows <= 32) switch (f.exchange) {
+         .local => {},
+@@ -48,7 +49,7 @@ pub fn resolvePost(f: *const Forward, rows: usize) !bool {
+                 const bytes = rows * c.hidden * 4;
+                 const stamp = prof_mod.span(f.prof, f.stream, .all_gather);
+                 defer stamp.end();
+-                if (try g.gatherPost(f.stream.handle, r.b.gathered + r.w.share.rank * bytes, r.b.gathered, .{ .x = r.b.x, .out = r.b.x, .post = r.b.post, .comb = r.b.comb, .rows = rows, .dims = c.hidden, .hc = !c.dsa })) return true;
++                if (try g.gatherPost(f.stream.handle, r.b.gathered + r.w.share.rank * bytes, r.b.gathered, .{ .x = r.b.x, .out = r.b.x, .post = r.b.post, .comb = r.b.comb, .rows = rows, .dims = c.hidden, .hc = !c.dsa, .wide = n.gather_post_wide })) return true;
+             }
+         },
+     };
+diff --git a/zig/src/families/glm/cuda_decode_settings.zig b/zig/src/families/glm/cuda_decode_settings.zig
+index 742398bee..4e83728a4 100644
+--- a/zig/src/families/glm/cuda_decode_settings.zig
++++ b/zig/src/families/glm/cuda_decode_settings.zig
+@@ -14,3 +14,11 @@ pub fn gatherPost(get: *const fn ([:0]const u8) ?[]const u8, problem: *[]const u
+     problem.* = "TF_GLM_GATHER_POST: 0 or 1";
+     return error.BadSetting;
+ }
++/// TF_GLM_GATHER_POST4: default off; 1 lets three ranks or more fold and post in the RoCE gather tail as two do.
++pub fn gatherPost4(get: *const fn ([:0]const u8) ?[]const u8, problem: *[]const u8) !bool {
++    const v = get("TF_GLM_GATHER_POST4") orelse return false;
++    if (std.mem.eql(u8, v, "0")) return false;
++    if (std.mem.eql(u8, v, "1")) return true;
++    problem.* = "TF_GLM_GATHER_POST4: 0 or 1";
++    return error.BadSetting;
++}
+diff --git a/zig/src/families/glm/cuda_engine.zig b/zig/src/families/glm/cuda_engine.zig
+index d794da36b..d17b9c6a0 100644
+--- a/zig/src/families/glm/cuda_engine.zig
++++ b/zig/src/families/glm/cuda_engine.zig
+@@ -299,7 +299,7 @@ pub const Engine = struct {
+ 
+     pub fn exchange(e: *const Engine) fw.Exchange {
+         if (e.local.len > 0) return .local; // the held shares meet in this process
+-        return .{ .nccl = .{ .lib = e.lib, .comm = e.comm, .collective = e.collective, .gather_post = if (e.group) |g| (if (e.settings.gather_post) g.fast else null) else null } };
++        return .{ .nccl = .{ .lib = e.lib, .comm = e.comm, .collective = e.collective, .gather_post = if (e.group) |g| (if (e.settings.gather_post) g.fast else null) else null, .gather_post_wide = e.group != null and e.settings.gather_post4 } };
+     }
+ 
+     pub fn view(e: *Engine, b: *fw.Buffers, out: *[1]fw.Rank) fw.Forward {
+diff --git a/zig/src/families/glm/cuda_env_test.zig b/zig/src/families/glm/cuda_env_test.zig
+index 72badb2d5..0583cc3f4 100644
+--- a/zig/src/families/glm/cuda_env_test.zig
++++ b/zig/src/families/glm/cuda_env_test.zig
+@@ -21,6 +21,7 @@ const switches = [_]Name{
+     .{ .name = "TF_GLM_GRAPHS" },
+     .{ .name = "TF_GLM_DSCORES", .default = true },
+     .{ .name = "TF_GLM_GATHER_POST", .default = true },
++    .{ .name = "TF_GLM_GATHER_POST4" },
+     .{ .name = "TF_GLM_SHARED_EXPERT", .default = true },
+     .{ .name = "TF_GLM_MOE_DIRECT" },
+     .{ .name = "TF_GLM_WIDE_EXPERT_TILE" },
+diff --git a/zig/src/families/glm/cuda_forward.zig b/zig/src/families/glm/cuda_forward.zig
+index 4d39adb2e..5c47a343b 100644
+--- a/zig/src/families/glm/cuda_forward.zig
++++ b/zig/src/families/glm/cuda_forward.zig
+@@ -165,7 +165,7 @@ pub const Pieces = pieces_mod.Pieces;
+ pub const Exchange = union(enum) {
+     local,
+     // collective: the boundary's gathers through it (the group's RoCE route once installed); side streams stay raw
+-    nccl: struct { lib: *const cuda.nccl.Library, comm: cuda.nccl.Comm, collective: ?@import("tp").Collective = null, gather_post: ?*@import("cuda").roce.Gather = null },
++    nccl: struct { lib: *const cuda.nccl.Library, comm: cuda.nccl.Comm, collective: ?@import("tp").Collective = null, gather_post: ?*@import("cuda").roce.Gather = null, gather_post_wide: bool = false },
+ };
+ 
+ /// One rank of the forward: its weights, its sequence's caches, the window's buffers.
+diff --git a/zig/src/families/glm/cuda_lane_costs.zig b/zig/src/families/glm/cuda_lane_costs.zig
+index 390763be4..827f6cfd4 100644
+--- a/zig/src/families/glm/cuda_lane_costs.zig
++++ b/zig/src/families/glm/cuda_lane_costs.zig
+@@ -176,7 +176,7 @@ fn keyShape(e: *const engine.Engine, sm: usize, driver: c_int, shape: []u8, pin:
+         set.l2pf.mb,                                        set.l2pf.ctas,                set.l2pf.pace_gbps,                     e.m.experts.nvfp4.warps,                    @intFromBool(set.kda_wide),
+         @intFromBool(set.tiled),                            set.dense_bits,               set.head_bits,                          @intFromBool(set.kv8),                      @intFromBool(set.pages),
+         set.kv_host,                                        @intFromBool(set.roce_multi), sys.getenv("NCCL_P2P_LEVEL") orelse "", sys.getenv("NCCL_MIN_NCHANNELS") orelse "", sys.getenv("NCCL_MAX_NCHANNELS") orelse "",
+-        @intFromBool(set.kda_pad),                          @intFromBool(e.m.mm.pdl),     @intFromBool(e.m.dsel),                 @intFromBool(set.roce_wide),                @as(u8, @intFromBool(set.gather_post)) | (@as(u8, @intFromBool(set.shared_expert)) << 1),
++        @intFromBool(set.kda_pad),                          @intFromBool(e.m.mm.pdl),     @intFromBool(e.m.dsel),                 @intFromBool(set.roce_wide),                @as(u8, @intFromBool(set.gather_post)) | (@as(u8, @intFromBool(set.shared_expert)) << 1) | (@as(u8, @intFromBool(set.gather_post4)) << 2),
+         if (e.m.experts.wide_tile) " expertTile64" else "", tail,
+     });
+ }
+@@ -273,7 +273,7 @@ test "GLM cost identity: the consumed key includes drafter precision and all tim
+     e.drafter = &dr;
+     var base: [512]u8 = undefined;
+     const before = try keyShape(&e, 121, 13000, &base, null);
+-    for (0..18) |which| {
++    for (0..19) |which| {
+         const original = e.settings;
+         switch (which) {
+             0 => dr.bits = 0,
+@@ -294,6 +294,7 @@ test "GLM cost identity: the consumed key includes drafter precision and all tim
+             15 => e.m.experts.wide_tile = true,
+             16 => e.settings.gather_post = false,
+             17 => e.settings.shared_expert = false,
++            18 => e.settings.gather_post4 = true,
+             else => unreachable,
+         }
+         var changed: [512]u8 = undefined;
+diff --git a/zig/src/families/glm/cuda_rank_settings_test.zig b/zig/src/families/glm/cuda_rank_settings_test.zig
+index 934c4e7e9..8d62747ff 100644
+--- a/zig/src/families/glm/cuda_rank_settings_test.zig
++++ b/zig/src/families/glm/cuda_rank_settings_test.zig
+@@ -90,6 +90,36 @@ test "GLM gather post: strict default-on setting and every-rank agreement" {
+     try std.testing.expectEqual(Mismatch{ .field = .gather_post, .rank = 1 }, mismatch(&all).?);
+ }
+ 
++test "GLM gather post: TF_GLM_GATHER_POST4 is strict, default off, and agreed at three ranks or more" {
++    const Reader = struct {
++        fn absent(_: [:0]const u8) ?[]const u8 {
++            return null;
++        }
++        fn off(key: [:0]const u8) ?[]const u8 {
++            return if (std.mem.eql(u8, key, "TF_GLM_GATHER_POST4")) "0" else null;
++        }
++        fn on(key: [:0]const u8) ?[]const u8 {
++            return if (std.mem.eql(u8, key, "TF_GLM_GATHER_POST4")) "1" else null;
++        }
++        fn bad(key: [:0]const u8) ?[]const u8 {
++            return if (std.mem.eql(u8, key, "TF_GLM_GATHER_POST4")) "yes" else null;
++        }
++    };
++    var problem: []const u8 = "";
++    try std.testing.expect(!(try Settings.read(Reader.absent, &problem)).gather_post4);
++    try std.testing.expect(!(try Settings.read(Reader.off, &problem)).gather_post4);
++    const on = try Settings.read(Reader.on, &problem);
++    try std.testing.expect(on.gather_post4);
++    try std.testing.expect(on.gather_post); // the two-rank tail's own switch keeps its default
++    try std.testing.expectError(error.BadSetting, Settings.read(Reader.bad, &problem));
++    try std.testing.expectEqualStrings("TF_GLM_GATHER_POST4: 0 or 1", problem);
++    const four = [_]Fingerprint{ Fingerprint.of(4, 0, .{}, 8192, true, @splat(0), @splat(0), @splat(0)), Fingerprint.of(4, 1, .{}, 8192, true, @splat(0), @splat(0), @splat(0)), Fingerprint.of(4, 2, on, 8192, true, @splat(0), @splat(0), @splat(0)), Fingerprint.of(4, 3, .{}, 8192, true, @splat(0), @splat(0), @splat(0)) };
++    try std.testing.expectEqual(Mismatch{ .field = .gather_post4, .rank = 2 }, mismatch(&four).?);
++    // two ranks fold in the tail either way, so a lone switch there is no difference
++    const two = [_]Fingerprint{ Fingerprint.of(2, 0, .{}, 8192, true, @splat(0), @splat(0), @splat(0)), Fingerprint.of(2, 1, on, 8192, true, @splat(0), @splat(0), @splat(0)) };
++    try std.testing.expectEqual(@as(?Mismatch, null), mismatch(&two));
++}
++
+ test "GLM shared expert: strict default-on setting and every-rank agreement" {
+     const Reader = struct {
+         fn absent(_: [:0]const u8) ?[]const u8 {
+diff --git a/zig/src/families/glm/cuda_ranks.zig b/zig/src/families/glm/cuda_ranks.zig
+index fed91facb..ce005a711 100644
+--- a/zig/src/families/glm/cuda_ranks.zig
++++ b/zig/src/families/glm/cuda_ranks.zig
+@@ -10,6 +10,7 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
+ pub const Settings = struct {
+     shared_expert: bool = true, // TF_GLM_SHARED_EXPERT: decode forks shared work with private scratch unless 0
+     gather_post: bool = true, // TF_GLM_GATHER_POST: TP2 decode folds and posts in the RoCE tail unless 0
++    gather_post4: bool = false, // TF_GLM_GATHER_POST4=1: three ranks or more fold and post in the RoCE tail too
+     kv8: bool = false, // --kv-cache fp8, supplied by the native options rather than an environment override
+     pages: bool = false, // TF_KV_PAGES as `open` resolves it (with the world and --kv-cache): every sequence on pages
+     prompt_fixed_k: bool = false, // TF_GLM_PROMPT_K: one (default) or shape (experimental fixed K slices)
+@@ -57,6 +58,7 @@ pub const Settings = struct {
+         var s: Settings = .{};
+         s.shared_expert = try @import("cuda_decode_settings.zig").sharedExpert(get, problem);
+         s.gather_post = try @import("cuda_decode_settings.zig").gatherPost(get, problem);
++        s.gather_post4 = try @import("cuda_decode_settings.zig").gatherPost4(get, problem);
+         if (get("TF_GLM_PROMPT_K")) |v| {
+             if (std.mem.eql(u8, v, "shape")) s.prompt_fixed_k = true else if (!std.mem.eql(u8, v, "one")) {
+                 problem.* = "TF_GLM_PROMPT_K: one or shape";
+@@ -246,7 +248,7 @@ pub fn toolPieces(s: *Settings, comptime get: *const fn ([:0]const u8) ?[]const
+ 
+ /// What every rank must agree on, as bytes the communicator carries.
+ pub const Fingerprint = extern struct {
+-    layout: u32 = 24, // this struct's version (23, plus keep_seqs)
++    layout: u32 = 25, // this struct's version (24, plus gather_post4)
+     world: u32,
+     rank: u32,
+     kv8: u32 = 0,
+@@ -276,6 +278,7 @@ pub const Fingerprint = extern struct {
+     l2pf: [4]u32 = @splat(0), // TF_GLM_L2PF's words: every rank prefetches alike, so none waits on a slower one's windows
+     shared_expert: u32 = 1,
+     gather_post: u32 = 1,
++    gather_post4: u32 = 0, // TF_GLM_GATHER_POST4=1 at three ranks or more: every rank posts in the gather tail alike
+     bits: u32 = 16 << 8 | 16, // TF_GLM_DENSE_BITS << 8 | TF_GLM_HEAD_BITS: every rank's matmuls read the same codes
+     capacity: u64, // tokens a sequence holds
+     heat_high: f64, // the heat bands in degrees (0 and 0: off): every rank must wait alike
+@@ -316,6 +319,7 @@ pub const Fingerprint = extern struct {
+         l2pf,
+         shared_expert,
+         gather_post,
++        gather_post4,
+         bits,
+         capacity,
+         heat_high,
+@@ -362,6 +366,7 @@ pub const Fingerprint = extern struct {
+             .l2pf = s.l2pf.words(),
+             .shared_expert = @intFromBool(s.shared_expert),
+             .gather_post = @intFromBool(s.gather_post),
++            .gather_post4 = @intFromBool(s.gather_post4 and world >= 3), // two ranks fold in the tail whatever it says
+             .bits = @as(u32, s.dense_bits) << 8 | s.head_bits,
+             .capacity = capacity,
+             .heat_high = if (s.heat) |b| b.high_c else 0,
+@@ -410,6 +415,7 @@ pub fn mismatch(all: []const Fingerprint) ?Mismatch {
+             "l2pf",
+             "shared_expert",
+             "gather_post",
++            "gather_post4",
+             "bits",
+             "capacity",
+             "heat_high",
+@@ -540,6 +546,7 @@ fn explain(f: Fingerprint.Field) []const u8 {
+         .l2pf => "TF_GLM_L2PF, _MB, _CTAS or _PACE_GBPS",
+         .shared_expert => "TF_GLM_SHARED_EXPERT",
+         .gather_post => "TF_GLM_GATHER_POST",
++        .gather_post4 => "TF_GLM_GATHER_POST4 at three ranks or more",
+         .bits => "TF_GLM_DENSE_BITS or TF_GLM_HEAD_BITS",
+         .capacity => "the sequence capacity (the context)",
+         .heat_high => "TF_HEAT_HIGH",
+diff --git a/zig/src/families/glm/cuda_ranks_test.zig b/zig/src/families/glm/cuda_ranks_test.zig
+index 27148e61d..eb772d183 100644
+--- a/zig/src/families/glm/cuda_ranks_test.zig
++++ b/zig/src/families/glm/cuda_ranks_test.zig
+@@ -199,7 +199,7 @@ test "every media limit is part of the ranks' agreement" {
+ test "every scheduling and identity field that differs stops the ranks" {
+     const zero = Fingerprint.of(2, 0, .{}, 8192, true, @splat(0), @splat(0), hashBytes("/same"));
+     const one = Fingerprint.of(2, 1, .{}, 8192, true, @splat(0), @splat(0), hashBytes("/same"));
+-    inline for (.{ "layout", "world", "rank", "pages", "split", "kda_wide", "kda_pad", "kv_live_half", "pieces", "solo", "keep_seqs", "pair", "layers", "mtp", "vision", "video_tokens", "max_images", "max_videos", "max_frames", "roce_multi", "roce_wide", "draft_split", "kv_host", "capacity", "heat_high", "heat_low", "kv_host_gib" }) |name| {
++    inline for (.{ "layout", "world", "rank", "pages", "split", "kda_wide", "kda_pad", "kv_live_half", "pieces", "solo", "keep_seqs", "pair", "layers", "mtp", "vision", "video_tokens", "max_images", "max_videos", "max_frames", "roce_multi", "roce_wide", "draft_split", "gather_post4", "kv_host", "capacity", "heat_high", "heat_low", "kv_host_gib" }) |name| {
+         var all = [_]Fingerprint{ zero, one };
+         @field(all[1], name) += 1;
+         try std.testing.expectEqual(@field(Fingerprint.Field, name), mismatch(&all).?.field);
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index cc0c18707..82a4bc165 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -145,6 +145,7 @@ const stock_rules = [_]Rule{
+     .{ .name = "TENSORFOLD_UNIFIED_HOST_COUNTS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (an integrated GPU on Linux: 1 counts /proc/meminfo, 0 the CUDA pool)" },
+     .{ .name = "TF_ROCE_GID_INDEX", .scope = .cuda, .kind = .u32, .forms = "a whole GID index from 0 to 2147483647" },
+     .{ .name = "TF_QWEN35_CHUNK_SOLO", .scope = .cuda, .kind = .size, .forms = "a solo prompt pass's rows, 4096 (off) or 8192" },
++    .{ .name = "TF_ROCE_STAGGER", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; 1 posts each RoCE all-gather shard to the ranks after this one first, wrapping, instead of rank 0 first)" },
+     .{ .name = "TF_ROCE_HCA", .scope = .cuda, .kind = .names, .max = 2, .forms = "one or two RDMA device names, comma-separated (the RoCE all-gather stripes over at most two)" },
+     .{ .name = "TF_GEMMA4_CHUNK_SOLO", .scope = .gemma4, .kind = .size, .forms = "a solo prompt pass's rows, a multiple of 512 up to 4096" },
+     .{ .name = "TF_GEMMA4_ARGMAX_GRAPH", .scope = .gemma4, .kind = .flag, .forms = "0 or 1 (1 puts a greedy round's argmax in the target graph; default 0)" },
+@@ -259,6 +260,7 @@ const stock_rules = [_]Rule{
+     .{ .name = "TF_GLM_GRAPHS", .scope = .glm, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_GLM_DSCORES", .scope = .glm, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_GLM_GATHER_POST", .scope = .glm, .kind = .flag, .forms = "0 or 1 (default 1)" },
++    .{ .name = "TF_GLM_GATHER_POST4", .scope = .glm, .kind = .flag, .forms = "0 or 1 (default 0; 1 also folds and posts in the RoCE gather tail at three ranks or more)" },
+     .{ .name = "TF_GLM_SHARED_EXPERT", .scope = .glm, .kind = .flag, .forms = "0 or 1 (default 1)" },
+     .{ .name = "TF_GLM_MOE_DIRECT", .scope = .glm, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_GLM_DFLASH2_LOG", .scope = .glm, .kind = .u64, .forms = "a whole unsigned 64-bit round count (0 logs no drafts)" },
+diff --git a/zig/src/platform/environment_valid_cases.zig b/zig/src/platform/environment_valid_cases.zig
+index c569dceef..e6d794268 100644
+--- a/zig/src/platform/environment_valid_cases.zig
++++ b/zig/src/platform/environment_valid_cases.zig
+@@ -195,6 +195,8 @@ pub const valid = [_]Case{
+     .{ .name = "TF_NEMOTRON_WORLD", .raw = "4294967295", .n = 4294967295 },
+     .{ .name = "TF_NEMOTRON_WIDE_ROUNDS", .raw = "0", .n = 0 },
+     .{ .name = "TF_NEMOTRON_WIDE_ROUNDS", .raw = "1", .n = 1 },
++    .{ .name = "TF_ROCE_STAGGER", .raw = "0", .n = 0 },
++    .{ .name = "TF_ROCE_STAGGER", .raw = "1", .n = 1 },
+     .{ .name = "TF_ROCE_HCA", .raw = "rocep1s0f0,rocep1s0f1", .n = 2 },
+     .{ .name = "TF_ROCE_HCA", .raw = "=mlx5_0:1", .n = 1 },
+     .{ .name = "TF_DRAMA_PREFILL_ROWS", .raw = " 128 ", .n = 128 },
+diff --git a/zig/tests/cuda/contract_glm_decode_host.zig b/zig/tests/cuda/contract_glm_decode_host.zig
+index 50fa16828..dd30fdc62 100644
+--- a/zig/tests/cuda/contract_glm_decode_host.zig
++++ b/zig/tests/cuda/contract_glm_decode_host.zig
+@@ -7,14 +7,19 @@ const c = core.contract.spec;
+ const t = std.testing;
+ 
+ test "GLM decode contract: every gather shape, rank, stripe and planted peer control is registered" {
+-    try t.expectEqual(@as(usize, 16), @typeInfo(@FieldType(gather.Set, "cases")).array.len);
+-    var seen: [16]bool = @splat(false);
++    try t.expectEqual(@as(usize, 40), @typeInfo(@FieldType(gather.Set, "cases")).array.len);
++    // two ranks: both; four (TF_GLM_GATHER_POST4): ranks 0, 2 and 3
++    var seen: [2][2][4][2][2]bool = @splat(@splat(@splat(@splat(@splat(false)))));
+     for (gather.entries) |e| {
+-        const at = @as(usize, @intFromBool(e.hc)) * 8 + @as(usize, e.rank) * 4 + (e.stripes - 1) * 2 + @intFromBool(e.bad);
+-        try t.expect(!seen[at]);
+-        seen[at] = true;
++        try t.expect(e.rank < e.world and (e.world == 2 or e.world == 4));
++        const v = &seen[e.world / 2 - 1][@intFromBool(e.hc)][e.rank][e.stripes - 1][@intFromBool(e.bad)];
++        try t.expect(!v.*);
++        v.* = true;
+     }
+-    for (seen) |v| try t.expect(v);
++    for (0..2) |w| for (0..2) |hc| for (0..4) |rank| for (0..2) |s| for (0..2) |bad| {
++        const want = if (w == 0) rank < 2 else rank != 1;
++        try t.expectEqual(want, seen[w][hc][rank][s][bad]);
++    };
+     inline for (.{ true, false }) |hc| {
+         var x: gather.Case = .{ .rig = undefined, .raw = undefined, .fused = undefined, .baseline = undefined, .hc = hc, .rank = 0, .bad_peer = false, .stripes = 1, .name = "inventory" };
+         const spec = x.kernel().spec;
+@@ -45,6 +50,20 @@ test "GLM decode contract: both replacements' FP64 stress rejects BF16 and FP16
+             try t.expect(!std.math.isFinite(bad[0]) or @abs(want[0] - bad[0]) > 100 * c.bound(a.kernel().spec, a.shape, want[0], mag[0]));
+         }
+     }
++    // four ranks (TF_GLM_GATHER_POST4): the stress fill's middle ranks hold zeros, the sum still 1024 only in FP32
++    var parts4: [32]f32 = @splat(0);
++    @memset(parts4[0..8], 1048576);
++    @memset(parts4[24..], -1047552);
++    inline for (.{ true, false }) |hc| {
++        var a: gather.Case = .{ .rig = undefined, .raw = undefined, .fused = undefined, .baseline = undefined, .hc = hc, .rank = 2, .world = 4, .bad_peer = false, .stripes = 1, .name = "stress4", .shape = .{ .rows = 1, .n = 8, .k = if (hc) 4 else 1 }, .parts = &parts4, .x = &x, .post = &post, .comb = &comb };
++        const n = a.count();
++        try a.reference(want[0..n], mag[0..n]);
++        try t.expectEqual(@as(f64, 1024), want[0]);
++        for ([_]c.Accum{ .bf16, .f16 }) |acc| {
++            try a.simulate(acc, .sequential, bad[0..n]);
++            try t.expect(!std.math.isFinite(bad[0]) or @abs(want[0] - bad[0]) > 100 * c.bound(a.kernel().spec, a.shape, want[0], mag[0]));
++        }
++    }
+     var y: [72]f32 = @splat(0);
+     @memset(y[0..8], 1048576);
+     @memset(y[8..16], -1047552);
+diff --git a/zig/tests/cuda/contract_glm_gather_post.zig b/zig/tests/cuda/contract_glm_gather_post.zig
+index 0532ebf8c..f6cee4889 100644
+--- a/zig/tests/cuda/contract_glm_gather_post.zig
++++ b/zig/tests/cuda/contract_glm_gather_post.zig
+@@ -1,4 +1,4 @@
+-//! TP2 gather plus GLM post: the real stripe/epoch kernel versus the parent's frozen post, without a NIC.
++//! TP2 (and TF_GLM_GATHER_POST4's TP4) gather plus GLM post: the real stripe/epoch kernel versus the parent's frozen post, without a NIC.
+ const std = @import("std");
+ const cuda = @import("cuda");
+ const core = @import("core");
+@@ -27,6 +27,7 @@ pub const Case = struct {
+     baseline: cuda.Function,
+     hc: bool,
+     rank: u8,
++    world: u8 = 2,
+     bad_peer: bool,
+     stripes: u32,
+     name: []const u8,
+@@ -93,7 +94,7 @@ pub const Case = struct {
+         const a = self.arena.?.allocator();
+         self.shape = shape;
+         const n = self.cells();
+-        self.parts = try a.alloc(f32, 2 * n);
++        self.parts = try a.alloc(f32, @as(usize, self.world) * n);
+         self.x = try a.alloc(u16, self.count());
+         self.post = try a.alloc(f32, shape.rows * 4);
+         self.comb = try a.alloc(f32, shape.rows * 16);
+@@ -105,7 +106,8 @@ pub const Case = struct {
+         for (self.comb) |*v| v.* = rng.float(f32) * 2 - 1;
+         if (fill == .stress) {
+             @memset(self.parts[0..n], 1048576);
+-            @memset(self.parts[n..], -1047552);
++            @memset(self.parts[n..], 0);
++            @memset(self.parts[(self.world - 1) * n ..][0..n], -1047552);
+             @memset(self.x, 0);
+             @memset(self.post, 1);
+             @memset(self.comb, 0);
+@@ -131,14 +133,14 @@ pub const Case = struct {
+         self.dcomb = try self.rig.input(std.mem.sliceAsBytes(self.comb));
+         self.out = try self.rig.output(self.count() * 2);
+         self.base = try self.rig.scratch(self.count() * 2);
+-        self.gathered = try self.rig.scratch(n * 2 * 4);
++        self.gathered = try self.rig.scratch(n * @as(usize, self.world) * 4);
+         self.wire = undefined;
+         self.wire.d = self.rig.gpu.d;
+         self.wire.f = self.raw;
+         self.wire.post_fn = self.fused;
+         self.wire.rank = self.rank;
+-        self.wire.world = 2;
+-        self.wire.layout = Layout.of(n * 4, 2);
++        self.wire.world = self.world;
++        self.wire.layout = Layout.of(n * 4, self.world);
+         self.region = .{ .d = self.rig.gpu.d, .ptr = try self.rig.scratch(self.wire.layout.total), .len = self.wire.layout.total };
+         self.wire.region_dev = self.region.ptr;
+         self.wire.counters = .{ .d = self.rig.gpu.d, .ptr = try self.rig.scratch(256), .len = 256 };
+@@ -150,15 +152,19 @@ pub const Case = struct {
+     }
+     fn resetWire(self: *Case, bad: bool, out: u64) !void {
+         const n = self.cells();
+-        const peer: usize = if (bad) self.rank else 1 - self.rank;
+-        const bytes = std.mem.sliceAsBytes(self.parts[peer * n ..][0..n]);
+-        for (0..2) |slot| try self.region.uploadAsync(self.wire.layout.recv + slot * self.wire.layout.slot_bytes, bytes, self.rig.s.handle);
+-        var flags: [128]u32 = @splat(0);
+-        const seq = self.seq + 1;
+-        for (0..2) |slot| {
+-            for (0..self.stripes) |h| flags[((slot * self.stripes) + h) * 32] = seq;
++        const peers: usize = self.world - 1;
++        for (0..peers) |p| {
++            // the planted control: peer 0's slot holds this rank's own shard
++            const from: usize = if (bad and p == 0) self.rank else cuda.roce.senderOf(self.rank, p);
++            const bytes = std.mem.sliceAsBytes(self.parts[from * n ..][0..n]);
++            for (0..2) |slot| try self.region.uploadAsync(self.wire.layout.recvAt(slot, p), bytes, self.rig.s.handle);
+         }
+-        try self.region.uploadAsync(self.wire.layout.flags, std.mem.sliceAsBytes(&flags), self.rig.s.handle);
++        var flags: [2 * (cuda.roce.max_world - 1) * 2 * 32]u32 = @splat(0);
++        const seq = self.seq + 1;
++        for (0..2) |slot| for (0..peers) |p| {
++            for (0..self.stripes) |h| flags[((slot * peers + p) * self.stripes + h) * 32] = seq;
++        };
++        try self.region.uploadAsync(self.wire.layout.flags, std.mem.sliceAsBytes(flags[0 .. (self.wire.layout.send - self.wire.layout.flags) / 4]), self.rig.s.handle);
+         try self.rig.gpu.d.check(self.rig.gpu.d.api.cuMemcpyDtoDAsync_v2(out, self.dx, self.count() * 2, self.rig.s.handle), "cuMemcpyDtoDAsync");
+     }
+     pub fn run(self: *Case) !void {
+@@ -172,7 +178,7 @@ pub const Case = struct {
+                     gg.deinit();
+                 } else |_| {}
+             };
+-            if (!try self.wire.gatherPost(self.rig.s.handle, self.dp + self.rank * self.cells() * 4, self.gathered, .{ .x = self.out, .out = self.out, .post = self.dpost, .comb = self.dcomb, .rows = self.shape.rows, .dims = self.shape.n, .hc = self.hc })) return error.GatherPostNotSelected;
++            if (!try self.wire.gatherPost(self.rig.s.handle, self.dp + self.rank * self.cells() * 4, self.gathered, .{ .x = self.out, .out = self.out, .post = self.dpost, .comb = self.dcomb, .rows = self.shape.rows, .dims = self.shape.n, .hc = self.hc, .wide = self.world != 2 })) return error.GatherPostNotSelected;
+             var graph = try cuda.graph.endCapture(self.rig.s);
+             capturing = false;
+             defer graph.deinit();
+@@ -191,7 +197,7 @@ pub const Case = struct {
+         if (self.hc) inline for (.{ self.dpost, self.dcomb }) |v| args.add(v);
+         args.add(@as(i64, @intCast(self.cells())));
+         args.add(@as(i64, @intCast(self.shape.n)));
+-        args.add(@as(i32, 2));
++        args.add(@as(i32, self.world));
+         try cuda.launch.launch(self.baseline, .{ .grid = .{ .x = @intCast(self.shape.rows), .y = @intCast((self.shape.n + 1023) / 1024) }, .block = .{ .x = 128 } }, self.rig.s, &args);
+         return self.rig.bytes(self.base, self.count() * 2);
+     }
+@@ -201,15 +207,23 @@ pub const Case = struct {
+         const s = at / d % self.streams();
+         const col = at % d;
+         const i = r * d + col;
+-        const terms = [2]f64{ self.parts[i], self.parts[self.cells() + i] };
+-        const sum = if (acc) |a| core.contract.rows.sumIn(a, order, &terms) else terms[0] + terms[1];
++        var all: [cuda.roce.max_world]f64 = undefined;
++        const terms = all[0..self.world];
++        var sum: f64 = 0;
++        var size: f64 = 0;
++        for (terms, 0..) |*term, k| {
++            term.* = self.parts[k * self.cells() + i];
++            sum += term.*;
++            size += @abs(term.*);
++        }
++        if (acc) |a| sum = core.contract.rows.sumIn(a, order, terms);
+         const branch: f64 = b16.value(b16.bits(@floatCast(sum)));
+         if (!self.hc) {
+             const x: f64 = b16.value(self.x[at]);
+-            return .{ .value = x + branch, .mag = @abs(x) + @abs(terms[0]) + @abs(terms[1]) };
++            return .{ .value = x + branch, .mag = @abs(x) + size };
+         }
+         var value: f64 = branch * self.post[r * 4 + s];
+-        var mag: f64 = (@abs(terms[0]) + @abs(terms[1])) * @abs(self.post[r * 4 + s]);
++        var mag: f64 = size * @abs(self.post[r * 4 + s]);
+         for (0..4) |t| {
+             const term = @as(f64, b16.value(self.x[(r * 4 + t) * d + col])) * self.comb[r * 16 + t * 4 + s];
+             value += term;
+@@ -239,12 +253,14 @@ pub const Case = struct {
+     }
+ };
+ 
+-const Entry = struct { hc: bool, rank: u8, stripes: u32, bad: bool, name: []const u8 };
++const Entry = struct { hc: bool, world: u8 = 2, rank: u8, stripes: u32, bad: bool, name: []const u8 };
++/// Two ranks (both of them) and TF_GLM_GATHER_POST4's four (the first, a middle and the last).
+ pub const entries = blk: {
+-    var values: [16]Entry = undefined;
++    var values: [40]Entry = undefined;
+     var i: usize = 0;
+-    for ([_]bool{ true, false }) |hc| for (0..2) |rank| for ([_]u32{ 1, 2 }) |stripes| for ([_]bool{ false, true }) |bad| {
+-        values[i] = .{ .hc = hc, .rank = rank, .stripes = stripes, .bad = bad, .name = std.fmt.comptimePrint("{s}GLM TP2 {s} gather/post rank {d}, {d} stripe(s){s}", .{ if (bad) "control: " else "cuda ", if (hc) "HC" else "residual", rank, stripes, if (bad) ": own shard twice" else "" }) };
++    for ([_]u8{ 2, 4 }) |world| for ([_]bool{ true, false }) |hc| for ([_]u8{ 0, 1, 2, 3 }) |rank| for ([_]u32{ 1, 2 }) |stripes| for ([_]bool{ false, true }) |bad| {
++        if (rank >= world or (world == 4 and rank == 1)) continue;
++        values[i] = .{ .hc = hc, .world = world, .rank = rank, .stripes = stripes, .bad = bad, .name = std.fmt.comptimePrint("{s}GLM TP{d} {s} gather/post rank {d}, {d} stripe(s){s}", .{ if (bad) "control: " else "cuda ", world, if (hc) "HC" else "residual", rank, stripes, if (bad) ": own shard twice" else "" }) };
+         i += 1;
+     };
+     break :blk values;
+@@ -257,7 +273,7 @@ pub const Set = struct {
+         self.mod = try cuda.Module.load(gpu.d, cuda.kernels.roce_gather);
+         for (entries) |e| {
+             const x = &self.cases[self.used];
+-            x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .raw = try self.mod.?.function("roce_gather"), .fused = try self.mod.?.function("roce_gather_post"), .baseline = try controls.function(if (e.hc) "tf_ctl_glm_hc_post_base" else "tf_ctl_glm_residual_base"), .hc = e.hc, .rank = e.rank, .stripes = e.stripes, .bad_peer = e.bad, .name = e.name };
++            x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .raw = try self.mod.?.function("roce_gather"), .fused = try self.mod.?.function("roce_gather_post"), .baseline = try controls.function(if (e.hc) "tf_ctl_glm_hc_post_base" else "tf_ctl_glm_residual_base"), .hc = e.hc, .world = e.world, .rank = e.rank, .stripes = e.stripes, .bad_peer = e.bad, .name = e.name };
+             self.used += 1;
+             try kernels.append(gpu.gpa, x.kernel());
+         }
+-- 
+2.43.0
+

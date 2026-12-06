@@ -1,0 +1,699 @@
+From 34f82cb104fa6b6489c04f52836b358467ed852d Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sat, 5 Dec 2026 17:48:12 -0400
+Subject: [PATCH 03/10] cuda: TF_CUDA_HOST_WFE=1 parks host waits in aarch64
+ WFET (port of upstream #2922)
+
+Opt-in, default off. On aarch64 Linux with FEAT_WFxT (HWCAP2_WFXT), the RoCE
+gather proxy's idle doorbell polls and GLM's token readback waits park the
+core in WFET on the waited word's exclusive monitor with a 1 ms counter
+deadline instead of busy polling. After 8192 idle parks the proxy naps as it
+does unset. Readback waits queue a cuStreamWriteValue32_v2 marker into a
+mapped 64-byte word after the stream's work, park until it lands (or a
+deadline-bounded cuStreamQuery reports done), then call the existing
+synchronize; any unexpected driver result hands that waiter back to the
+existing synchronize for good. Without FEAT_WFxT it warns and waits as unset.
+
+Port notes against fast1310:
+- cuda_sampler.zig: our draw is split into drawFull and drawRows; both
+  readback waits use the sampler's waiter.
+- dflash_block.download (DFlash2 rank 0 candidate readback) uses the
+  engine's waiter as well (not in upstream; same stream and thread as picks).
+- roce.zig: upstream's teardown->deinit refactor (their 600-line rule) is
+  left out; only the proxy loop changes. Unset, the drain mask 63 is the
+  same cadence as `% 64`.
+- environment docs/valid cases placed against our tables; gradient-serving
+  pins updated for driver.zig, root.zig and environment.zig.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ docs/environment.md                          |   1 +
+ zig/src/cuda/driver.zig                      |   5 +-
+ zig/src/cuda/host_wait.zig                   | 359 +++++++++++++++++++
+ zig/src/cuda/roce.zig                        |   7 +-
+ zig/src/cuda/root.zig                        |   2 +
+ zig/src/families/glm/cuda_engine.zig         |   2 +
+ zig/src/families/glm/cuda_engine_pick.zig    |   4 +-
+ zig/src/families/glm/cuda_follow.zig         |   4 +-
+ zig/src/families/glm/cuda_sampler.zig        |   6 +-
+ zig/src/families/glm/dflash_block.zig        |   2 +-
+ zig/src/platform/environment.zig             |   1 +
+ zig/src/platform/environment_test.zig        |  12 +
+ zig/src/platform/environment_valid_cases.zig |   2 +
+ zig/tests/fixtures/gradient-serving.tsv      |   6 +-
+ 14 files changed, 401 insertions(+), 12 deletions(-)
+ create mode 100644 zig/src/cuda/host_wait.zig
+
+diff --git a/docs/environment.md b/docs/environment.md
+index de6197314..aa11069ed 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -96,6 +96,7 @@ Diagnostics quote and escape the supplied text so it cannot create another termi
+ | `TF_QWEN_LAZY_SAVE` | Qwen 3.5/3.8 on CUDA: exactly `0` or `1`, read once; unset is `0`. `1` leaves a kept prompt state's key/value rows in the whole (unpaged) cache that wrote them: a save copies only the recurrent state, and a restore into the same cache copies only that back. The rows reach the host, into one pinned buffer a conversation's states share as prefixes, before the cache rewrites them or the disk tier reads the state. A save leaves its rows only when a host buffer already has room for them (the cache's own, or a budgeted spare it then takes); otherwise it copies everything as with the switch unset, so no turn pins more than it does today. A conversation's buffer is freed with the last state that reads it. States are charged their full size against `--prompt-cache-gib`, as with the switch unset. Bytes are only moved, so tokens and output are unchanged; paged caches and device-memory saves keep today's path. |
+ | `TF_QWEN_LAZY_SAVE_VERIFY` | With `TF_QWEN_LAZY_SAVE=1`: exactly `0` or `1`, read once; unset is `0`. `1` also copies every lazy save's rows to the host and, at every restore that copied no rows, compares the cache's rows with them piece by piece, logging each difference as `VERIFY:`. A check, slower than either path alone. |
+ | `TF_QWEN35_CHUNK_SOLO` | Qwen 3.5/3.6/3.8 on CUDA: 4096 or 8192 rows a foreground prompt pass while no other stream decodes (a background warm pass keeps 4096); unset, empty or 4096 is off, with main's scratch. Checked when the model loads, with the family's own message |
++| `TF_CUDA_HOST_WFE` | Exactly `0` or `1`, checked when the CUDA backend starts; default off. `1` on an aarch64 Linux host with FEAT_WFxT parks the RoCE proxy's idle polls and GLM's token readback waits (greedy pick, sampled draws, step broadcast, DFlash2's candidate download) in WFET on the waited word's exclusive monitor, with a 1 ms counter deadline (after a long idle stretch the proxy naps as it does unset); any unexpected driver result hands the wait back to the existing synchronize. Without FEAT_WFxT it logs a warning and waits as unset. Tokens are unchanged |
+ | `TF_GEMMA4_CHUNK_SOLO` | Gemma 4 on CUDA: a multiple of 512 from 512 through 4096; unset, empty or 512 is off. Checked when the model loads, with the family's own message |
+ | `TF_GEMMA4_ARGMAX_GRAPH` | Gemma 4 on CUDA: exactly `0` or `1`; default off. `1` captures a greedy verify round's argmax (the same `tf_round_bf16_argmax` over the same logits) in the target forward's graph, skips the drawn-token download no greedy entry reads, and stages each forward's ids, positions and slots in pinned memory; target tokens keep their bits |
+ | `TF_DRAMA_PREFILL_ROWS` | Drama 3 on CUDA: whole prompt rows a chunk, 1 through 1024; default 1. Checked when the checkpoint opens, with its own message |
+diff --git a/zig/src/cuda/driver.zig b/zig/src/cuda/driver.zig
+index 2ee2d530d..e3271131f 100644
+--- a/zig/src/cuda/driver.zig
++++ b/zig/src/cuda/driver.zig
+@@ -16,8 +16,11 @@ pub const Driver = struct {
+     api: abi.Api,
+     /// cuFuncGetName (CUDA 12.3+; optional: an older driver opens without it): a failed launch names its kernel
+     func_name: ?FuncGetName = null,
++    /// Optional, as cuFuncGetName: only TF_CUDA_HOST_WFE's stream waits use it.
++    write_value32: ?WriteValue32 = null,
+ 
+     pub const FuncGetName = *const fn (*?[*:0]const u8, abi.Function) callconv(.c) abi.Result;
++    pub const WriteValue32 = *const fn (abi.Stream, abi.DevicePtr, u32, c_uint) callconv(.c) abi.Result;
+ 
+     pub fn open() Error!Driver {
+         return openPath(platform.cuda_driver);
+@@ -35,7 +38,7 @@ pub const Driver = struct {
+                 return error.MissingSymbol;
+             };
+         }
+-        const d: Driver = .{ .lib = lib, .api = api, .func_name = lib.lookup(FuncGetName, "cuFuncGetName") };
++        const d: Driver = .{ .lib = lib, .api = api, .func_name = lib.lookup(FuncGetName, "cuFuncGetName"), .write_value32 = lib.lookup(WriteValue32, "cuStreamWriteValue32_v2") };
+         try d.check(api.cuInit(0), "cuInit");
+         var buf: [256]u8 = undefined;
+         if (d.tooOld(&buf)) |why| {
+diff --git a/zig/src/cuda/host_wait.zig b/zig/src/cuda/host_wait.zig
+new file mode 100644
+index 000000000..e8e509dc9
+--- /dev/null
++++ b/zig/src/cuda/host_wait.zig
+@@ -0,0 +1,359 @@
++//! TF_CUDA_HOST_WFE=1 (off by default): the named host waits park the core in WFET instead of polling.
++const std = @import("std");
++const builtin = @import("builtin");
++const abi = @import("abi.zig");
++const Error = @import("driver.zig").Error;
++const memory = @import("memory.zig");
++const Stream = @import("stream.zig").Stream;
++const sys = @import("sys");
++
++const arm = builtin.cpu.arch == .aarch64 and builtin.os.tag == .linux;
++const hwcap2_wfxt: u64 = 1 << 31; // HWCAP2_WFXT in Linux's arch/arm64/include/uapi/asm/hwcap.h
++const auxval = if (builtin.link_libc) std.c.getauxval else std.os.linux.getauxval;
++pub const Mode = enum(u8) { unread, off, on, no_wfxt };
++var mode = std.atomic.Value(Mode).init(.unread);
++const Totals = struct { waits: u64 = 0, parks: u64 = 0, by_marker: u64 = 0, by_query: u64 = 0, ticks: u64 = 0 };
++var totals_lock: std.atomic.Mutex = .unlocked;
++var totals: Totals = .{};
++var logged_at: u64 = 0;
++
++/// What the setting and AT_HWCAP2 allow: on only when asked on an aarch64 Linux host with WFET.
++pub fn modeOf(asked: bool, hwcap2: u64) Mode {
++    if (!asked) return .off;
++    return if (arm and hwcap2 & hwcap2_wfxt != 0) .on else .no_wfxt;
++}
++/// The setting, decided once per process; only the deciding caller logs.
++pub fn on() bool {
++    const m = mode.load(.acquire);
++    if (m != .unread) return m == .on;
++    const asked = sys.environment.read(bool, "TF_CUDA_HOST_WFE", false) catch false; // startup refuses bad text
++    const v = modeOf(asked, if (arm) @as(u64, auxval(std.elf.AT.HWCAP2)) else 0);
++    if (mode.cmpxchgStrong(.unread, v, .acq_rel, .acquire)) |won| return won == .on;
++    switch (v) {
++        .on => std.log.info("host waits: WFET parks of up to 1 ms (TF_CUDA_HOST_WFE=1)", .{}),
++        .no_wfxt => std.log.warn("TF_CUDA_HOST_WFE=1 needs aarch64 Linux with FEAT_WFxT; waits keep polling", .{}),
++        .unread, .off => {},
++    }
++    return v == .on;
++}
++/// The counter clock and the wait instruction sequence of an aarch64 host.
++const Cpu = struct {
++    fn now() u64 {
++        return asm volatile ("isb\nmrs %[t], cntvct_el0"
++            : [t] "=r" (-> u64),
++            :
++            : .{ .memory = true });
++    }
++    /// One millisecond in counter ticks.
++    fn slice() u64 {
++        const f = asm volatile ("mrs %[f], cntfrq_el0"
++            : [f] "=r" (-> u64),
++        );
++        return f / 1000;
++    }
++    /// Waits while `word` holds `old`, by Arm ARM DDI 0487 D1.7.1: clearing LDXR's monitor is a WFET wake-up event.
++    fn wait(word: *const u32, old: u32, deadline: u64) void {
++        // SEVL then WFE empty the Event Register; LDXR arms the monitor; WFET (x9 = CNTVCT deadline) waits for an event
++        asm volatile (
++            \\sevl
++            \\wfe
++            \\ldxr w10, [x11]
++            \\eor w10, w10, w12
++            \\cbnz w10, 1f
++            \\.inst 0xd5031009
++            \\1:
++            :
++            : [p] "{x11}" (word),
++              [old] "{x12}" (@as(u64, old)),
++              [dl] "{x9}" (deadline),
++            : .{ .x10 = true, .memory = true });
++    }
++};
++/// WFET parks of a RoCE proxy's idle stretch before it naps as it does unset.
++pub const idle_parks: u64 = 8192;
++/// The RoCE proxy's `n`th idle wait on its doorbell: a 1 ms WFET park, then after `idle_parks` the proxy's nap.
++pub fn idle(word: *const u32, old: u32, n: u64) void {
++    if (comptime !arm) return;
++    idleWith(Cpu, @import("roce_nap.zig").pause, word, old, n);
++}
++fn idleWith(comptime H: type, comptime nap: fn () void, word: *const u32, old: u32, n: u64) void {
++    if (n > idle_parks) return nap(); // a long idle stretch sleeps, so the kernel's idle states can take the core
++    H.wait(word, old, H.now() + H.slice()); // the caller rechecks after any wake
++}
++/// Adds one finished marker wait to the totals; a debug line carries them at most every 10 s of the clock `H`.
++fn count(comptime H: type, parks: u64, by_marker: bool, ticks: u64) void {
++    while (!totals_lock.tryLock()) std.atomic.spinLoopHint();
++    defer totals_lock.unlock();
++    totals.waits += 1;
++    totals.parks += parks;
++    if (by_marker) totals.by_marker += 1 else totals.by_query += 1;
++    totals.ticks += ticks;
++    const t = H.now();
++    if (totals.waits != 1 and t -% logged_at < 10_000 * H.slice()) return;
++    logged_at = t;
++    const ms = totals.ticks / @max(1, H.slice());
++    std.log.debug("host waits: {d} marker waits, {d} parks, {d} ended by the marker, {d} by the query, {d} ms", .{
++        totals.waits, totals.parks, totals.by_marker, totals.by_query, ms,
++    });
++}
++/// One owner's mapped marker word, used by one thread at a time, allocated at its first parked wait.
++pub const Waiter = struct {
++    buf: ?memory.HostBuffer = null,
++    dev: abi.DevicePtr = 0,
++    seq: u32 = 0,
++    refused: bool = false, // after any unexpected result this waiter takes the existing synchronize only
++    pending: ?Stream = null, // the stream of a queued marker write not yet known to have landed
++    pub fn deinit(w: *Waiter) void {
++        if (w.pending) |s| s.synchronize() catch { // no proof that the GPU's write retired: keep its 64-byte word
++            std.log.warn("TF_CUDA_HOST_WFE: a marker write may still land; its word is kept", .{});
++            w.* = .{};
++            return;
++        };
++        if (w.buf) |*b| b.free();
++        w.* = .{};
++    }
++    /// `stream.synchronize()`; with the setting on, the core first parks until a marker queued after the work lands.
++    pub fn synchronize(w: *Waiter, stream: Stream) Error!void {
++        return w.synchronizeWith(Cpu, stream);
++    }
++    fn synchronizeWith(w: *Waiter, comptime H: type, stream: Stream) Error!void {
++        if (comptime (arm or H != Cpu)) if (on() and !w.refused) w.parked(H, stream);
++        stream.synchronize() catch |e| { // at once after a landed marker, the whole wait after a fallback
++            w.refused = true;
++            return e;
++        };
++        if (w.pending) |p| if (p.handle == stream.handle) {
++            w.pending = null; // only this stream's completion retires its marker write
++        };
++    }
++    fn refuse(w: *Waiter, what: []const u8, res: ?abi.Result) void {
++        w.refused = true;
++        std.log.warn("TF_CUDA_HOST_WFE: {s} failed ({?d}); this waiter uses the existing synchronize", .{ what, res });
++    }
++    /// Parks until the marker lands or the stream is done; anything else hands the wait back to the existing path.
++    fn parked(w: *Waiter, comptime H: type, s: Stream) void {
++        if (w.pending != null) return w.refuse("an earlier marker write's completion", null);
++        const d = s.d;
++        const write = d.write_value32 orelse return w.refuse("the cuStreamWriteValue32_v2 lookup", null);
++        if (w.buf == null) {
++            var b = memory.HostBuffer.allocMapped(d, 64) catch return w.refuse("the marker allocation", null);
++            w.dev = b.device() catch {
++                b.free();
++                return w.refuse("the marker's device address", null);
++            };
++            @atomicStore(u32, @as(*u32, @ptrCast(b.bytes.ptr)), w.seq, .release);
++            w.buf = b;
++        }
++        const word: *u32 = @ptrCast(w.buf.?.bytes.ptr);
++        const next = w.seq +% 1;
++        const r = write(s.handle, w.dev, next, 0); // flags 0: ordered after the stream's work, with a system fence
++        if (r != abi.success) return w.refuse("cuStreamWriteValue32_v2", r);
++        w.seq = next;
++        w.pending = s;
++        const tick = H.slice();
++        const start = H.now();
++        var query_at = start + tick; // one deadline across wakeups, so frequent events cannot postpone the query
++        var parks: u64 = 0;
++        while (true) {
++            const v = @atomicLoad(u32, word, .acquire);
++            if (v == next) return count(H, parks, true, H.now() - start);
++            H.wait(word, v, query_at);
++            parks += 1;
++            if (H.now() < query_at) continue;
++            const q = d.api.cuStreamQuery(s.handle);
++            if (q == abi.success) return count(H, parks, false, H.now() - start); // done, the marker not seen yet
++            if (q != abi.error_not_ready) return w.refuse("cuStreamQuery", q);
++            query_at = H.now() + tick;
++        }
++    }
++};
++
++/// A clock and wait for the host tests: every wait returns early and moves the clock 10 ticks; a slice is 100.
++const Clock = struct {
++    var t: u64 = 0;
++    var waits: usize = 0;
++    fn now() u64 {
++        return t;
++    }
++    fn slice() u64 {
++        return 100;
++    }
++    fn wait(_: *const u32, _: u32, _: u64) void {
++        waits += 1;
++        t += 10;
++    }
++};
++/// A driver for the host tests: counts marker writes, synchronizes and frees; NOT_READY stands for a failure.
++const Fake = struct {
++    var word: [64]u8 align(64) = @splat(0);
++    var writes: usize = 0;
++    var syncs: usize = 0;
++    var frees: usize = 0;
++    var queries: usize = 0;
++    var gpu_writes = true; // the "GPU" stores the marker as it is queued
++    var write_result: abi.Result = abi.success;
++    var failing: ?abi.Stream = null; // this stream's synchronize returns NOT_READY
++    var query_results: []const abi.Result = &.{}; // then success
++    const s1: abi.Stream = @ptrFromInt(0x10);
++    const s2: abi.Stream = @ptrFromInt(0x20);
++    fn reset() void {
++        word = @splat(0);
++        writes = 0;
++        syncs = 0;
++        frees = 0;
++        queries = 0;
++        gpu_writes = true;
++        write_result = abi.success;
++        failing = null;
++        query_results = &.{};
++        Clock.t = 0;
++        Clock.waits = 0;
++    }
++    fn hostAlloc(p: *?*anyopaque, _: usize, _: c_uint) callconv(.c) abi.Result {
++        p.* = &word;
++        return abi.success;
++    }
++    fn devicePointer(dev: *abi.DevicePtr, _: ?*anyopaque, _: c_uint) callconv(.c) abi.Result {
++        dev.* = 0x1000;
++        return abi.success;
++    }
++    fn freeHost(_: ?*anyopaque) callconv(.c) abi.Result {
++        frees += 1;
++        return abi.success;
++    }
++    fn write(_: abi.Stream, _: abi.DevicePtr, v: u32, _: c_uint) callconv(.c) abi.Result {
++        writes += 1;
++        if (write_result == abi.success and gpu_writes) @atomicStore(u32, @as(*u32, @ptrCast(&word)), v, .release);
++        return write_result;
++    }
++    fn sync(s: abi.Stream) callconv(.c) abi.Result {
++        syncs += 1;
++        return if (failing != null and failing.? == s) abi.error_not_ready else abi.success;
++    }
++    fn query(_: abi.Stream) callconv(.c) abi.Result {
++        queries += 1;
++        return if (queries <= query_results.len) query_results[queries - 1] else abi.success;
++    }
++    fn driver() @import("driver.zig").Driver {
++        var d: @import("driver.zig").Driver = .{ .lib = undefined, .api = undefined, .write_value32 = write };
++        d.api.cuMemHostAlloc = hostAlloc;
++        d.api.cuMemHostGetDevicePointer_v2 = devicePointer;
++        d.api.cuMemFreeHost = freeHost;
++        d.api.cuStreamSynchronize = sync;
++        d.api.cuStreamQuery = query;
++        return d;
++    }
++    fn use(m: Mode) void {
++        reset();
++        mode.store(m, .release);
++    }
++};
++test "host wait: the setting is on only when asked on a host with WFET" {
++    try std.testing.expectEqual(Mode.off, modeOf(false, hwcap2_wfxt));
++    try std.testing.expectEqual(Mode.no_wfxt, modeOf(true, 0));
++    try std.testing.expectEqual(if (arm) Mode.on else Mode.no_wfxt, modeOf(true, hwcap2_wfxt));
++}
++test "host wait: unset, no marker is queued and the wait is the existing synchronize" {
++    Fake.use(.off);
++    defer mode.store(.unread, .release);
++    const d = Fake.driver();
++    var w: Waiter = .{};
++    try w.synchronizeWith(Clock, Stream.borrowed(&d, Fake.s1));
++    try std.testing.expect(Fake.writes == 0 and Fake.syncs == 1 and w.buf == null);
++    w.deinit();
++}
++test "host wait: set without HWCAP2_WFXT, no marker is queued and the wait is the existing synchronize" {
++    Fake.use(modeOf(true, 0));
++    defer mode.store(.unread, .release);
++    const d = Fake.driver();
++    var w: Waiter = .{};
++    try w.synchronizeWith(Clock, Stream.borrowed(&d, Fake.s1));
++    try std.testing.expect(Fake.writes == 0 and Fake.syncs == 1 and w.buf == null);
++    w.deinit();
++}
++test "host wait: a marker the GPU stored ends the wait, and teardown frees its word" {
++    Fake.use(.on);
++    defer mode.store(.unread, .release);
++    const d = Fake.driver();
++    var w: Waiter = .{};
++    try w.synchronizeWith(Clock, Stream.borrowed(&d, Fake.s1));
++    try w.synchronizeWith(Clock, Stream.borrowed(&d, Fake.s1));
++    try std.testing.expect(!w.refused and w.pending == null and w.seq == 2 and Fake.writes == 2 and Fake.syncs == 2);
++    try std.testing.expect(Clock.waits == 0 and Fake.queries == 0);
++    w.deinit();
++    try std.testing.expectEqual(@as(usize, 1), Fake.frees);
++}
++test "host wait: early wakes do not postpone the stream query past its deadline" {
++    Fake.use(.on);
++    defer mode.store(.unread, .release);
++    const d = Fake.driver();
++    var w: Waiter = .{};
++    Fake.gpu_writes = false;
++    Fake.query_results = &.{abi.error_not_ready};
++    try w.synchronizeWith(Clock, Stream.borrowed(&d, Fake.s1));
++    // ten 10-tick wakes reach each 100-tick deadline: one query not ready, then one done
++    try std.testing.expect(Clock.waits == 20 and Fake.queries == 2 and !w.refused and w.pending == null);
++    w.deinit();
++}
++test "host wait: a marker error falls back to the existing synchronize, and the waiter stays on it" {
++    Fake.use(.on);
++    defer mode.store(.unread, .release);
++    const d = Fake.driver();
++    var w: Waiter = .{};
++    Fake.write_result = 1; // CUDA_ERROR_INVALID_VALUE
++    try w.synchronizeWith(Clock, Stream.borrowed(&d, Fake.s1));
++    try std.testing.expect(w.refused and w.pending == null and Fake.syncs == 1);
++    try w.synchronizeWith(Clock, Stream.borrowed(&d, Fake.s1));
++    try std.testing.expect(Fake.writes == 1 and Fake.syncs == 2);
++    w.deinit();
++}
++test "host wait: a stream query error falls back, and the existing synchronize's error is the one returned" {
++    Fake.use(.on);
++    defer mode.store(.unread, .release);
++    const d = Fake.driver();
++    var w: Waiter = .{};
++    Fake.gpu_writes = false;
++    Fake.query_results = &.{999};
++    Fake.failing = Fake.s1;
++    try std.testing.expectError(error.NotReady, w.synchronizeWith(Clock, Stream.borrowed(&d, Fake.s1)));
++    try std.testing.expect(w.refused and w.pending != null and Fake.queries == 1 and Fake.syncs == 1);
++    w.deinit(); // the drain fails again: the word stays allocated
++    try std.testing.expect(Fake.frees == 0 and w.buf == null and w.pending == null);
++}
++test "host wait: another stream's success does not retire an unconfirmed marker write" {
++    Fake.use(.on);
++    defer mode.store(.unread, .release);
++    const d = Fake.driver();
++    var w: Waiter = .{};
++    Fake.gpu_writes = false;
++    Fake.query_results = &.{999};
++    Fake.failing = Fake.s1;
++    try std.testing.expectError(error.NotReady, w.synchronizeWith(Clock, Stream.borrowed(&d, Fake.s1)));
++    try w.synchronizeWith(Clock, Stream.borrowed(&d, Fake.s2));
++    try std.testing.expect(w.pending != null and w.pending.?.handle == Fake.s1 and Fake.writes == 1);
++    w.deinit();
++    try std.testing.expectEqual(@as(usize, 0), Fake.frees);
++}
++test "host wait: a proxy's idle stretch parks up to idle_parks, then naps" {
++    const Nap = struct {
++        var naps: usize = 0;
++        fn pause() void {
++            naps += 1;
++        }
++    };
++    Clock.waits = 0;
++    var word: u32 = 7;
++    idleWith(Clock, Nap.pause, &word, 7, 1);
++    idleWith(Clock, Nap.pause, &word, 7, idle_parks);
++    try std.testing.expect(Clock.waits == 2 and Nap.naps == 0);
++    idleWith(Clock, Nap.pause, &word, 7, idle_parks + 1);
++    try std.testing.expect(Clock.waits == 2 and Nap.naps == 1);
++}
++test "host wait: idle smoke test on a host with WFET" {
++    var word: u32 = 8;
++    idle(&word, 7, 1);
++    if (!(arm and @as(u64, auxval(std.elf.AT.HWCAP2)) & hwcap2_wfxt != 0)) return;
++    word = 7;
++    idle(&word, 7, 1);
++    idle(&word, 7, idle_parks + 1);
++}
+diff --git a/zig/src/cuda/roce.zig b/zig/src/cuda/roce.zig
+index 20683f5e4..45029c2d8 100644
+--- a/zig/src/cuda/roce.zig
++++ b/zig/src/cuda/roce.zig
+@@ -22,6 +22,7 @@ pub const max_world = layout.max_world;
+ pub const peerIndex = layout.peerIndex;
+ pub const senderOf = layout.senderOf;
+ pub const firstUnreachable = layout.firstUnreachable;
++const host_wait = @import("host_wait.zig");
+ 
+ const max_peers = max_world - 1;
+ const send_depth = 256;
+@@ -442,16 +443,18 @@ pub const Gather = struct {
+     /// The proxy: spins on the doorbell and posts each sequence in order (a missed one from its slot's size).
+     fn proxy(g: *Gather) void {
+         const c = g.ctrl();
++        const wfe = host_wait.on();
++        const m: u64 = if (wfe) 7 else 63; // a park lasts up to 1 ms: the CQs drain every 8 parks, or every 64 polls
+         var idle: u64 = 0;
+         while (g.running.load(.monotonic)) {
+             const seq = @atomicLoad(u32, &c[layout.c_seq], .acquire);
+             if (seq == g.last_seq) {
+                 idle += 1;
+-                if (idle % 64 == 0) for (0..g.n_hca) |h| g.drain(h) catch {
++                if (idle & m == 0) for (0..g.n_hca) |h| g.drain(h) catch {
+                     g.failed.store(true, .release);
+                     return;
+                 };
+-                if (idle >= idle_spins) nap.pause();
++                if (wfe) host_wait.idle(&c[layout.c_seq], seq, idle) else if (idle >= idle_spins) nap.pause();
+                 continue;
+             }
+             idle = 0;
+diff --git a/zig/src/cuda/root.zig b/zig/src/cuda/root.zig
+index eeb17447b..80ad917c4 100644
+--- a/zig/src/cuda/root.zig
++++ b/zig/src/cuda/root.zig
+@@ -33,6 +33,7 @@ pub const cublaslt = @import("cublaslt.zig");
+ pub const nccl = @import("nccl.zig");
+ pub const roce = @import("roce.zig");
+ pub const roce_pair_rule = @import("roce_pair_rule.zig");
++pub const host_wait = @import("host_wait.zig");
+ pub const triton = @import("triton.zig");
+ pub const aot = @import("aot.zig");
+ pub const aot_pdl = @import("aot_pdl.zig");
+@@ -121,6 +122,7 @@ test {
+     _ = train_q4;
+     _ = train_attn;
+     _ = @import("memory.zig");
++    _ = @import("host_wait.zig");
+     _ = @import("download_stage_test.zig");
+     _ = memory_receipt;
+     _ = @import("grouped.zig");
+diff --git a/zig/src/families/glm/cuda_engine.zig b/zig/src/families/glm/cuda_engine.zig
+index d17b9c6a0..bd1806652 100644
+--- a/zig/src/families/glm/cuda_engine.zig
++++ b/zig/src/families/glm/cuda_engine.zig
+@@ -86,6 +86,7 @@ pub const Engine = struct {
+     bm: fw.Buffers, // the MTP head's rows
+     bs: ?fw.Buffers = null, // shared verify windows (with the MTP head, as the lane core shares only then)
+     pairs: cuda.DeviceBuffer, // every rank's (value, id) of a greedy draw
++    waiter: cuda.host_wait.Waiter = .{}, // TF_CUDA_HOST_WFE: the greedy picks' parked waits
+     smp: sampler.Sampler,
+     seqs: std.ArrayList(?*Seq) = .empty, // every stream's sequence by slot (the lane backend's), slot 0 made at init
+     cur: *Seq = undefined, // the bound slot's: every step below runs on it
+@@ -269,6 +270,7 @@ pub const Engine = struct {
+         e.prompt_out.free();
+         e.smp.deinit();
+         e.pairs.free();
++        e.waiter.deinit();
+         if (e.bs) |*b| b.deinit();
+         e.bm.deinit();
+         e.bd.deinit();
+diff --git a/zig/src/families/glm/cuda_engine_pick.zig b/zig/src/families/glm/cuda_engine_pick.zig
+index 9936bd4b5..8a460ca3a 100644
+--- a/zig/src/families/glm/cuda_engine_pick.zig
++++ b/zig/src/families/glm/cuda_engine_pick.zig
+@@ -30,7 +30,7 @@ pub fn greedyRows(e: *Engine, logits: u64, rows: usize, out: []u32) !void {
+         try cuda_pdl.launch(e.m.glue.top1, .{ .grid = .{ .x = 1 }, .block = .{ .x = 1024 } }, e.stream, &a);
+     }
+     if (e.group) |g| try g.allGather(e.stream, mine, e.pairs.ptr, bytes) else try e.lib.check(e.lib.api.ncclAllGather(mine, e.pairs.ptr, bytes, .u8, e.comm, e.stream.handle), "ncclAllGather");
+-    try e.stream.synchronize();
++    try e.waiter.synchronize(e.stream);
+     try e.checkGathers();
+     var all: [ranks.max_world * pick_rows][4]u32 = undefined;
+     try cuda.memory.download(e.d, e.pairs.ptr, std.mem.asBytes(&all)[0 .. world * bytes]);
+@@ -58,7 +58,7 @@ fn pick(e: *Engine, logits: u64, sums: bool) !chance.Pick {
+     const stamp = @import("cuda_prof.zig").span(e.profiling_prompt, e.stream, .token_gather);
+     if (e.group) |g| try g.allGather(e.stream, mine, e.pairs.ptr, pair_bytes) else try e.lib.check(e.lib.api.ncclAllGather(mine, e.pairs.ptr, pair_bytes, .u8, e.comm, e.stream.handle), "ncclAllGather");
+     stamp.end();
+-    try e.stream.synchronize();
++    try e.waiter.synchronize(e.stream);
+     try e.checkGathers();
+     var all: [ranks.max_world][4]u32 = undefined; // Engine.init refuses a larger world
+     try cuda.memory.download(e.d, e.pairs.ptr, std.mem.asBytes(&all)[0 .. world * pair_bytes]);
+diff --git a/zig/src/families/glm/cuda_follow.zig b/zig/src/families/glm/cuda_follow.zig
+index 63e1322f8..f1c9dbbd5 100644
+--- a/zig/src/families/glm/cuda_follow.zig
++++ b/zig/src/families/glm/cuda_follow.zig
+@@ -54,6 +54,7 @@ pub const Link = struct {
+     ids: []u32, // host copy of the last step's ids
+     gpa: std.mem.Allocator,
+     wait: bool, // TF_GLM_LINK_WAIT=1: every step uploaded and waited for, as before the put
++    waiter: cuda.host_wait.Waiter = .{}, // TF_CUDA_HOST_WFE: the step broadcast's parked wait
+     asleep: bool = false, // rank 0: the other ranks sleep on their lines (cuda.tp_watch) until its next step
+ 
+     pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, lib: *const cuda.nccl.Library, comm: cuda.nccl.Comm, stream: cuda.Stream, asked_ids: usize) !Link {
+@@ -77,11 +78,12 @@ pub const Link = struct {
+         if (@import("cuda_disk_ranks.zig").link == l) @import("cuda_disk_ranks.zig").link = null;
+         l.gpa.free(l.ids);
+         l.buf.free();
++        l.waiter.deinit();
+     }
+ 
+     fn bcast(l: *Link, bytes: usize) !void {
+         try l.post(bytes);
+-        try l.stream.synchronize();
++        try l.waiter.synchronize(l.stream);
+     }
+ 
+     fn post(l: *Link, bytes: usize) !void {
+diff --git a/zig/src/families/glm/cuda_sampler.zig b/zig/src/families/glm/cuda_sampler.zig
+index ee6eaee52..b23d0b3c3 100644
+--- a/zig/src/families/glm/cuda_sampler.zig
++++ b/zig/src/families/glm/cuda_sampler.zig
+@@ -66,6 +66,7 @@ pub const Sampler = struct {
+     rule: cuda.DeviceBuffer,
+     meta: cuda.DeviceBuffer,
+     tok: cuda.DeviceBuffer,
++    waiter: cuda.host_wait.Waiter = .{}, // TF_CUDA_HOST_WFE: the draws' parked waits
+ 
+     pub fn init(d: *const cuda.Driver, vocab: usize, rows: usize) !Sampler {
+         var m = try cuda.Module.load(d, cuda.kernels.sample);
+@@ -86,6 +87,7 @@ pub const Sampler = struct {
+     }
+ 
+     pub fn deinit(s: *Sampler) void {
++        s.waiter.deinit();
+         s.tok.free();
+         s.meta.free();
+         s.rule.free();
+@@ -123,7 +125,7 @@ pub const Sampler = struct {
+         var args: cuda.Args = .{};
+         s.appendDrawArgs(&args);
+         try cuda.launch.launch(s.draws.draw_fn, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 1024 } }, stream, &args);
+-        try stream.synchronize();
++        try s.waiter.synchronize(stream);
+         try s.tok.download(0, std.mem.sliceAsBytes(out[0..rows]));
+     }
+ 
+@@ -135,7 +137,7 @@ pub const Sampler = struct {
+         // The rank-block staging rows are free once gather's strided copies run on this stream.
+         const scratch = if (s.stage.len >= rows * cuda.sample.Draws.row_scratch) s.stage.ptr else null;
+         try s.draws.drawRows(stream, s.full.ptr, s.vocab, s.rule.ptr, s.meta.ptr, s.tok.ptr, rows, scratch);
+-        try stream.synchronize();
++        try s.waiter.synchronize(stream);
+         try s.tok.download(0, std.mem.sliceAsBytes(out[0..rows]));
+     }
+ 
+diff --git a/zig/src/families/glm/dflash_block.zig b/zig/src/families/glm/dflash_block.zig
+index 38f028419..4e5f4423f 100644
+--- a/zig/src/families/glm/dflash_block.zig
++++ b/zig/src/families/glm/dflash_block.zig
+@@ -61,7 +61,7 @@ fn read(dr: *const Drafter, e: anytype, dst: []u8, src: u64) !void {
+ 
+ /// After the pass: the stream idle, a failed RoCE gather's error raised, `src` read into `dst`.
+ pub fn download(dr: *const Drafter, e: anytype, dst: []u8, src: u64) !void {
+-    try e.stream.synchronize();
++    try e.waiter.synchronize(e.stream); // TF_CUDA_HOST_WFE: the engine's parked wait; unset, the stream's synchronize
+     try read(dr, e, dst, src);
+ }
+ 
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 128fa23c9..d3388d195 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -143,6 +143,7 @@ const stock_rules = [_]Rule{
+     .{ .name = "TENSORFOLD_LFM2_KV_PAGES", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (unset leases pool pages)" },
+     .{ .name = "TENSORFOLD_LFM3_KV_PAGES", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (unset leases pool pages)" },
+     .{ .name = "TENSORFOLD_UNIFIED_HOST_COUNTS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (an integrated GPU on Linux: 1 counts /proc/meminfo, 0 the CUDA pool)" },
++    .{ .name = "TF_CUDA_HOST_WFE", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (1: the RoCE proxy and GLM's token readback waits park the core in aarch64 WFET instead of polling; needs FEAT_WFxT)" },
+     .{ .name = "TF_ROCE_GID_INDEX", .scope = .cuda, .kind = .u32, .forms = "a whole GID index from 0 to 2147483647" },
+     .{ .name = "TF_QWEN35_CHUNK_SOLO", .scope = .cuda, .kind = .size, .forms = "a solo prompt pass's rows, 4096 (off) or 8192" },
+     .{ .name = "TF_ROCE_STAGGER", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; 1 posts each RoCE all-gather shard to the ranks after this one first, wrapping, instead of rank 0 first)" },
+diff --git a/zig/src/platform/environment_test.zig b/zig/src/platform/environment_test.zig
+index 934a901b9..bdb4f7357 100644
+--- a/zig/src/platform/environment_test.zig
++++ b/zig/src/platform/environment_test.zig
+@@ -239,6 +239,18 @@ test "environment: word switches take 0 and 1 and the word forms in any case; ex
+     try t.expectError(error.InvalidEnvironment, e.parse("TF_DSV41_KV_SPLIT", "true"));
+ }
+ 
++test "environment: the host-wait switch is exact 0 or 1, refused by name when the CUDA backend starts" {
++    const name = "TF_CUDA_HOST_WFE";
++    for ([_][]const u8{ "true", "on", "yes", "01", " 1", "1 ", "2" }) |raw| {
++        try t.expectError(error.InvalidEnvironment, e.parse(name, raw));
++        const why = (try e.refusal(a, Env{ .name = name, .raw = raw }, .{ .cuda = true })).?;
++        defer a.free(why);
++        try t.expect(std.mem.indexOf(u8, why, name) != null);
++    }
++    try t.expect(!try e.value(bool, name, null, false));
++    try t.expect(!try e.value(bool, name, "0", false));
++    try t.expect(try e.value(bool, name, "1", false));
++}
+ test "environment: the keep-others switch is exact 0 or 1, checked when the CUDA backend starts" {
+     const name = "TENSORFOLD_PROMPT_CACHE_KEEP_OTHERS";
+     for ([_][]const u8{ "true", "on", "yes", "01", " 1", "1 ", "2" }) |raw| {
+diff --git a/zig/src/platform/environment_valid_cases.zig b/zig/src/platform/environment_valid_cases.zig
+index e6d794268..1924b46b8 100644
+--- a/zig/src/platform/environment_valid_cases.zig
++++ b/zig/src/platform/environment_valid_cases.zig
+@@ -87,6 +87,8 @@ pub const valid = [_]Case{
+     .{ .name = "TF_CUDA_SEGMENTS", .raw = "4", .n = 4 },
+     .{ .name = "TF_CUDA_CARVEOUT", .raw = "0", .n = 0 },
+     .{ .name = "TF_CUDA_CARVEOUT", .raw = "1", .n = 1 },
++    .{ .name = "TF_CUDA_HOST_WFE", .raw = "0", .n = 0 },
++    .{ .name = "TF_CUDA_HOST_WFE", .raw = "1", .n = 1 },
+     .{ .name = "TF_DRM_CARD", .raw = "/dev/dri/card0", .n = 0 },
+     .{ .name = "TF_CUDA_CARVEOUT_SOURCE", .raw = "drm", .n = 0 },
+     .{ .name = "TF_CUDA_CARVEOUT_SOURCE", .raw = "daemon", .n = 1 },
+diff --git a/zig/tests/fixtures/gradient-serving.tsv b/zig/tests/fixtures/gradient-serving.tsv
+index 8785a528c..5c29b1e7b 100644
+--- a/zig/tests/fixtures/gradient-serving.tsv
++++ b/zig/tests/fixtures/gradient-serving.tsv
+@@ -90,7 +90,7 @@ zig/src/cuda/carveout_lend.zig	5f9de00aa854e57b09170bcef5fc4944b9724fbf3b8bfe62b
+ zig/src/cuda/ck.zig	5b247901025d0f001e44c98e022729d007758ffd4719ec34b957c55dcc008e46	raw	commits 739c924de, a79678c56, e40bd6eae, 186c31eed, a6f4044fc, c0a58fd30, 48ea204ac, e367c8f55, 7e082a6df; HELD: must be re-qualified by the LW device gates on the 1.1.1 candidate
+ zig/src/cuda/context.zig	f7c911e93cccd4f89d4a80a8a8786c765a94864a2c22102ff128a018eb55ec1f	raw	commits ac38ad1da, cc50aef49, e9bf05ffd, ef23b5934; series patches 14-runtime-foundation.patch; HELD: must be re-qualified by the LW device gates on the 1.1.1 candidate; #2914 (the release SM refusal before any retain)
+ zig/src/cuda/cublaslt.zig	d87f865fc03cf94bdcbe83504f74a6e569d70c10ca792b675122e9eadda26eec	raw	main f1ab10fe98 (Clef's joint schema head on the GPU; a new path), 52375ee098 (#2285: layout_cols, the split-K and reduction algo-config attributes and cublasLtMatmulAlgoConfigGetAttribute for Qwen3 embeddings; existing entries unchanged), #1767 (Linear.initTyped: X and W as bf16, fp16 or fp32 for Idol's denoiser; initEpilogue passes bf16, so existing plans are unchanged)
+-zig/src/cuda/driver.zig	f20856bd06afe9365ab9ca1bc39800ccb260ade2704197c033e1344a0c8dd742	raw	commits e9bf05ffd, b923e554c, b2c75a98a; series patches 14-runtime-foundation.patch; HELD: must be re-qualified by the LW device gates on the 1.1.1 candidate
++zig/src/cuda/driver.zig	7c2db6fc5f6d7f981328f204378cd133aa4383225aa9cb45482572cb1402ece5	raw	commits e9bf05ffd, b923e554c, b2c75a98a; series patches 14-runtime-foundation.patch; HELD: must be re-qualified by the LW device gates on the 1.1.1 candidate; #2922 (optional cuStreamWriteValue32_v2 for TF_CUDA_HOST_WFE's stream waits)
+ zig/src/cuda/embed_rows.zig	3fa5e28ab46b4daef2c820b3ad3f7d331bc77f55ea340a7a3cac64b21584c5f4	raw	#3471: Gemma 4 holds its tied embedding once; token rows read the head's 4-bit tiles; replies unchanged
+ zig/src/cuda/exlr8.zig	1e2164096ae949a8a9a4903df82c7c0c184a6f5e1ba5ba4423038a42b0633fc6	raw
+ zig/src/cuda/experts.zig	5d2cd5aa511b267f7a0800e0c3fd0bb7492ca0e50ed8558c0ee342fb680cc320	raw	main 3768bc0168 (#2843: grouped EXL3 experts launched and sized at the caller's tile and pair count; no kernel source change), #1630 (a bf16 format: its Grouped member, decode and prompt arms and prompt tile; other formats unchanged); #4493 (opt-in paired prompt experts, 128-row items); #5042 (an mxfp4 format: its Grouped member, decode and prompt arms, prompt tile and Layer notes; other formats unchanged)
+@@ -109,7 +109,7 @@ zig/src/cuda/nvfp4.zig	0556e93c12e4eb21db45d0d9d9ee7d4c1c4ab6a32a359b67edfc0b4b7
+ zig/src/cuda/qlinear.zig	c2c4d14479ecb9e4f578df8f1e56a7cbb84a93b9fb30962fa8cfdc4c00640b89	raw	commits da01294e0, 7f6f940eb, 4cec0eba1, c360607f0, ba1a9a2bb, b631fe069, 0a2a1c681, aca5a88e2, c12503be2, 7b17d0eb7, d7e44b555, 59be20e24, d40bc9e8b, f1f7f9abd, 3915bceaf, e8eabc82c; series patches 14-runtime-foundation.patch, 25-mimo-02.patch; MiMo-only aliases omitted from this candidate; HELD: must be re-qualified by the LW device gates on the 1.1.1 candidate; #3131
+ zig/src/cuda/qmmf.zig	2d1ab1d6c2cf636a20427b93839a902df01cf54962f77bc9ff96b49040fb3d76	raw	main ec76abd45, c3acc3466, fbf8d960d (BF16 prompt tile, Flash Next only), 6a1feb26e (TF_QMMF_HALF_BELOW refused by name); dependent decode launches: weights load before griddepcontrol.wait (TF_QMMF_WFIRST), Lane.pdl; TF_FLASHNEXT_FUSED_SPLIT (fuse_split_n, default 0: main's kernels); threshold owned by Flash Next's lane, other families keep 0; #4533 optional FP4/FP8/FP8G half tiles, default off; #3131; #5052 factors slice-partial byte sizing into requiredPartBytes without changing its plan
+ zig/src/cuda/rank_scatter.zig	303fd707713af732dd1d31c6a940dd4eeed44e9b26fe202919da5925654fc212	raw
+-zig/src/cuda/root.zig	d98138446891b009e11ec899f779a0e48fc567278552aba8fcc922f115ebc80f	raw	main 42735f94f0 (#2335: cuda.mla exported), (cuda.affine_experts exported for Hy4-flash); main 42735f94f0 (#2335: cuda.mla exported); #3518 (exports roce_pair_rule; the test block imports roce_layout, roce_pairs and roce_pair_rule); #4493 (opt-in paired prompt experts, 128-row items); #4533 exports qmmf_half; #5051: cuda.topk_rows and cuda.sparse_index exported; slice 1 of #4846: cuda.sparse_attention exported; main 32c4e3d8f (#3368: the fn_int4 image registered, the int4 module exported and its tests listed); #5442: cuda.tfq4 exported; TFQ5+TP: cuda.tfq3_tp and cuda.tfq5 exported
++zig/src/cuda/root.zig	a48383c6eade654345210d970ffb1d61bae5e6f13c7326d6f423445c18523bc1	raw	main 42735f94f0 (#2335: cuda.mla exported), (cuda.affine_experts exported for Hy4-flash); main 42735f94f0 (#2335: cuda.mla exported); #3518 (exports roce_pair_rule; the test block imports roce_layout, roce_pairs and roce_pair_rule); #4493 (opt-in paired prompt experts, 128-row items); #4533 exports qmmf_half; #5051: cuda.topk_rows and cuda.sparse_index exported; slice 1 of #4846: cuda.sparse_attention exported; main 32c4e3d8f (#3368: the fn_int4 image registered, the int4 module exported and its tests listed); #5442: cuda.tfq4 exported; TFQ5+TP: cuda.tfq3_tp and cuda.tfq5 exported; #2922 (exports host_wait for TF_CUDA_HOST_WFE; the test block imports host_wait)
+ zig/src/cuda/route_rows.zig	e23257dea1f244ebba4399d7bc0730953f75eebbd7789819d5785e88a8907206	raw
+ zig/src/cuda/sample.zig	9e3a31bd0480284ff069148b2d3c92f1e2ba24f16c18362dae9de48ec7fc65fe	raw	series patches 02-cuda-rounds.patch; HELD: must be re-qualified by the LW device gates on the 1.1.1 candidate; main 37b0776ce (#2680: adds ruleFor and rule, which reach the same core rule, byte-equal over a 25,480-setting grid; existing code unchanged), #3124
+ zig/src/cuda/segments.zig	8d029a27a7b2a77916c91c9e650cee07c25aec317efacfdb3f8f8967744899a9	raw
+@@ -191,4 +191,4 @@ zig/src/families/inkling2/metal/backend.zig	a044a05d061fc524c911208c6a8a47637c26
+ zig/src/families/inkling2/metal/forward_final.zig	51f7d543c16cd18133860dc8ac3c1381a90be52605913005d229c2770e64c1fd	raw	#5693: opt-in queued prompt chunks; main decode and relative-bias paths retained; device equality and timing unrun
+ zig/src/families/inkling2/metal/prefill_chunks.zig	8767fb1051541768f2ec0420013030d723697b3fa04a63312ec9d61340d5ba69	raw	#5693: opt-in queued prompt chunks; main decode and relative-bias paths retained; device equality and timing unrun
+ zig/src/families/inkling2/metal/prefill_feed.zig	3f361563fa08f5fbc206f4c3519601b44b503a0e400dfdc25835a866a44d30bd	raw	#5693: opt-in queued prompt chunks; main decode and relative-bias paths retained; device equality and timing unrun
+-zig/src/platform/environment.zig	fc4bdef1ca31cb22b81d58e23911aa8437e549097d3cc8c65e6cc141577274b8	raw	#5693: opt-in queued prompt chunks; main decode and relative-bias paths retained; device equality and timing unrun
++zig/src/platform/environment.zig	0e2ee574faf1c113ca4f28e1c4ded45c37060ba8774effd67ce467cc1545ed02	raw	#5693: opt-in queued prompt chunks; main decode and relative-bias paths retained; device equality and timing unrun; #2922 (TF_CUDA_HOST_WFE registered as a CUDA 0-or-1 flag)
+-- 
+2.43.0
+

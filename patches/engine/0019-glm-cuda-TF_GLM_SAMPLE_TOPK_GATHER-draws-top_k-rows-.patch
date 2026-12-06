@@ -1,0 +1,848 @@
+From 4ddc6432d5453f252e0128d1472860adb72cf029 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sat, 5 Dec 2026 18:06:20 -0400
+Subject: [PATCH 04/10] glm cuda: TF_GLM_SAMPLE_TOPK_GATHER draws top_k rows
+ from each rank's top_k
+
+A sampled GLM row broadcasts every rank's BF16 vocabulary columns (154,880
+a row, 8.7 MB a round at 28 rows) so each rank can draw from whole rows.
+With TF_GLM_SAMPLE_TOPK_GATHER=1 on every rank at TP>1, a draw whose rows
+all have 0 < top_k <= 64 instead runs tf_span_top on each rank's columns
+(its top_k as (key, global id) pairs in the draw's order), one
+ncclAllGather of 64 pairs a row, and tf_span_draw, which sorts the pairs
+and runs sample.cu's pick(). The row's top_k lies inside the union of the
+ranks' top_k, in the same order, and its max is the first key, so pick()
+reads the same inputs and draws the same token.
+
+Other rows (top_k 0 or above 64, structured steps, a shared window holding
+such a row, held shares) keep the whole-row gather. Default off: no change.
+The switch joins rank agreement (fingerprint layout 25 on its own branch; 27 in the combined series). TF_GLM_PROF=1 also
+logs each draw path's rows, bytes received and time.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ docs/environment-names.md                     |   1 +
+ docs/environment.md                           |   1 +
+ docs/recipes/glm-5.3-flash-cuda.md            |   8 +
+ zig/build/glm_family_host.zig                 |   3 +
+ zig/kernels/cuda/sample.cu                    |   1 +
+ zig/kernels/cuda/sample_span_top.cuh          |  84 +++++
+ zig/src/core/contract/glm_decode_records.zig  |   3 +
+ zig/src/families/glm/cuda.zig                 |   1 +
+ zig/src/families/glm/cuda_decode_settings.zig |  10 +-
+ zig/src/families/glm/cuda_engine.zig          |   3 +
+ zig/src/families/glm/cuda_env_test.zig        |   1 +
+ .../families/glm/cuda_rank_settings_test.zig  |  35 ++
+ zig/src/families/glm/cuda_ranks.zig           |   9 +-
+ zig/src/families/glm/cuda_sample_top.zig      | 324 ++++++++++++++++++
+ zig/src/families/glm/cuda_sampler.zig         |  70 +++-
+ zig/src/platform/environment.zig              |   1 +
+ 16 files changed, 551 insertions(+), 4 deletions(-)
+ create mode 100644 zig/kernels/cuda/sample_span_top.cuh
+ create mode 100644 zig/src/families/glm/cuda_sample_top.zig
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index c8dd97458..bb3a486fc 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -641,6 +641,7 @@ reports the setting's own value, does not count as logging.
+ | `TF_GLM_RANK` | release, tool, test | other |
+ | `TF_GLM_REQUEST_STARTS` | release, tool, test | other |
+ | `TF_GLM_ROCE_MULTI` | release, tool, test | other |
++| `TF_GLM_SAMPLE_TOPK_GATHER` | release, tool, test | other |
+ | `TF_GLM_SHARED` | release, tool, test | other |
+ | `TF_GLM_SHARED_EXPERT` | release, tool, test | other |
+ | `TF_GLM_VISION_FUSED` | release, tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index aa11069ed..86a8af533 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -113,6 +113,7 @@ Diagnostics quote and escape the supplied text so it cannot create another termi
+ | `TF_GLM_SHARED` | Exactly `0` or `1`; default on (GLM windows share a forward); read on rank 0 |
+ | `TF_GLM_DSEL` | Exactly `0` or `1`; default on (a GLM decode window's DSA select runs on many CTAs; 0 keeps one CTA a row) |
+ | `TF_GLM_GRAPHS` | Exactly `0` or `1`; default off (GLM verify windows replay as CUDA graphs); set on every rank |
++| `TF_GLM_SAMPLE_TOPK_GATHER` | Exactly `0` or `1`; default off (a sampled GLM row gathers every rank's whole BF16 logits). On, at TP=2 or more, a sampled row with `0 < top_k <= 64` gathers only each rank's top_k (key, token id) pairs and draws the same token; other rows keep the whole-row gather. Set on every rank (rank agreement refuses a mix) |
+ | `TF_GLM_DSCORES` | Exactly `0` or `1`; default on (a GLM decode window's DSA index scores run on glm_index_scores; 0 keeps tf_glm_scores) |
+ | `TF_GLM_GATHER_POST4` | Exactly `0` or `1`; default off. With `TF_ROCE=1` at three ranks or more (and `TF_GLM_GATHER_POST` on, its default), a decode window's RoCE gather adds every rank's FP32 partial rank 0 first, as `hc_post` and `residual_add` add the gathered slots, and posts in the gather tail, skipping the gathered copies and the separate post launch; the same bytes. Two ranks fold in the tail either way. Part of the ranks' agreement and the lane-cost identity |
+ | `TF_GLM_MOE_DIRECT` | Exactly `0` or `1`; default off. On, a GLM decode window's EXL3 experts read the top-k kernel's flat picks and leave their slot rows in place, summed with the shared expert's row by one kernel: no row copies and no slot write, the same bytes (#3570) |
+diff --git a/docs/recipes/glm-5.3-flash-cuda.md b/docs/recipes/glm-5.3-flash-cuda.md
+index 379228f66..3efc9758e 100644
+--- a/docs/recipes/glm-5.3-flash-cuda.md
++++ b/docs/recipes/glm-5.3-flash-cuda.md
+@@ -359,6 +359,14 @@ for the independent FP64, fused/wide and replay checks, and the complete CUDA ke
+ Before performance qualification, build the CUDA runner with the release nvcc, run the `GLM TP2` replacement contracts and their own-shard-twice controls, and inspect the pending `roce_gather_post` resource record. The contracts seed the real gather protocol on one GPU; they do not replace a two-machine RoCE run. Compare exact tokens for code and chat, one and two streams, with the same checkpoint, prompts, seeds and cache state on both ranks.
+ 
+ 
++## Sampled draws from each rank's top_k
++
++`TF_GLM_SAMPLE_TOPK_GATHER=0` (default) draws a sampled row (temperature above 0) from whole rows: every rank broadcasts its BF16 vocabulary columns, about 310 KB a row (8.7 MB a round at 28 rows), and each rank draws. With `TF_GLM_SAMPLE_TOPK_GATHER=1` on every rank at TP=2 or more, a round whose sampled rows all have `0 < top_k <= 64` instead runs `tf_span_top` on each rank's own columns (its top_k as key and global token id pairs, in the draw's order: `logit / T` descending, then the lower token id), one `ncclAllGather` of 64 pairs a row (512 bytes a row a rank), and `tf_span_draw`, which sorts the gathered pairs and runs the same `pick()` as `tf_draw_rows_finish`. Every token of the row's top_k is in its own rank's top_k, so the sorted pairs begin with the row's top_k in the same order, and their first key is the row's maximum: temperature, top_p, min_p and the keyed race read the same values and draw the same token.
++
++Rows that read more than the top_k keep the whole-row gather: `top_k` 0 or above 64, a structured-output step (the grammar masks whole rows), and a shared window that holds any such row. The prompt's logprob rows and the structured redraw gather whole rows on their own paths. GLM on CUDA offers no decode logprobs and no presence or frequency penalties, and DFlash2 and MTP drafts are accepted by token equality with the target's keyed draw, not by the target's probabilities, so nothing else reads the gathered rows after a draw. The switch participates in rank agreement. A kernel image without `tf_span_top` logs that it is off and keeps whole rows.
++
++Before enabling it in serving, compare seeded `T=0.7 top_k=20` replies switch on and off at one and eight streams (identical token ids), then the sampled `draw` section and four- and eight-stream throughput under `TF_GLM_PROF=1`.
++
+ ## Shared expert during decode
+ 
+ `TF_GLM_SHARED_EXPERT=1` (default) forks the shared gate/up, activation and FP32 down projection onto an owned nonblocking stream, while the router and routed experts run on the main stream. An event forks after the normalized input, and the main stream joins before combination; CUDA graph capture preserves those edges. The FP32 down output is the logical last slot in a separate contiguous allocation, so the combine reads it last with the original weights and FMA order and needs no `put_slot` copy. Routed slots retain their original stride. Direct EXL3 keeps its existing tail combine. Prompt and partial-fill paths keep the original serial implementation.
+diff --git a/zig/build/glm_family_host.zig b/zig/build/glm_family_host.zig
+index 321dd30d5..5db5076d3 100644
+--- a/zig/build/glm_family_host.zig
++++ b/zig/build/glm_family_host.zig
+@@ -6,6 +6,9 @@ pub fn steps(b: *std.Build, cuda: *std.Build.Module, glm: *std.Build.Module, mod
+     const sampler_prob_step = b.step("test-glm-sampler-prob-host", "GLM CUDA sampler output pointer and storage without a GPU");
+     sampler_prob_step.dependOn(&sampler_prob.step);
+     step.dependOn(&sampler_prob.step);
++    const sample_topk = b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{ "GLM sample top-k gather:", "TF_GLM_SAMPLE_TOPK_GATHER:" } }));
++    b.step("test-glm-sample-topk-host", "TF_GLM_SAMPLE_TOPK_GATHER's rank top_k merge, seeded draws and rank agreement without a GPU").dependOn(&sample_topk.step);
++    step.dependOn(&sample_topk.step);
+     // GLM CUDA's startup watcher (named phases, a warning while NCCL init or a load blocks), from cuda.zig's room
+     b.step("test-startup-watch-host", "Blocked startup phase warnings without a driver or communicator").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = cuda, .filters = &.{"startup watcher:"} })).step);
+     const host = b.graph.host;
+diff --git a/zig/kernels/cuda/sample.cu b/zig/kernels/cuda/sample.cu
+index 47ac6316f..aaaaefd9e 100644
+--- a/zig/kernels/cuda/sample.cu
++++ b/zig/kernels/cuda/sample.cu
+@@ -542,3 +542,4 @@ extern "C" __global__ void __launch_bounds__(256) tf_grammar_mask(__nv_bfloat16*
+ }
+ #include "sample_penalties.cuh"
+ #include "sample_slices.cuh"
++#include "sample_span_top.cuh"
+diff --git a/zig/kernels/cuda/sample_span_top.cuh b/zig/kernels/cuda/sample_span_top.cuh
+new file mode 100644
+index 000000000..947291025
+--- /dev/null
++++ b/zig/kernels/cuda/sample_span_top.cuh
+@@ -0,0 +1,84 @@
++// TF_GLM_SAMPLE_TOPK_GATHER: a sampled row with 0 < top_k <= SPAN_K drawn from every rank's local top_k, not whole rows.
++// Each rank selects its columns' top_k under the draw's own order (key(bf16 * inv_t) desc, token id asc) as
++// (key, token id) pairs; the ranks all-gather them, and every rank sorts the gathered pairs and runs pick() on them.
++// The global top_k lies inside the union of the local ones, so pick() reads the same sorted head and the same row max
++// (its first key) that tf_draw_rows_finish and gpu_sample read over the whole row: the same token, bit for bit.
++#pragma once
++namespace tf_sample {
++
++// The most candidates a rank sends a row; the gather's word layout (host: glm/cuda_sample_top.zig k_max).
++constexpr unsigned SPAN_K = 64;
++
++// One rank's columns of row blockIdx.x (bf16 [rows][V]): its top_k (key, id0 + column) unsorted, then empty pairs.
++__device__ __forceinline__ void span_top(const __nv_bfloat16* L, unsigned V, const Rule* rule, unsigned id0, uint2* OUT) {
++    __shared__ Shared s;
++    const unsigned row = blockIdx.x, t = threadIdx.x;
++    const Rule rl = rule[row];
++    uint2* out = OUT + static_cast<size_t>(row) * SPAN_K;
++    const unsigned want = min(max(rl.top_k, 1u), SPAN_K);  // the host sends 0 < top_k <= SPAN_K only
++    const Row r{L + static_cast<size_t>(row) * V, V, rl.inv_t, t, t & 31u, t >> 5};
++    const Top top = top_keys(r, want, s);  // first_block's select: `above` keys past top.key, ties to top.idcut
++    if (t == 0) {
++        s.fill[0] = 0u;
++        s.fill[1] = 0u;
++    }
++    __syncthreads();
++    for (unsigned i = t; i < V; i += TG) {
++        const unsigned k = key(r.v(i));
++        if (k > top.key) {
++            const unsigned at = atomicAdd(&s.fill[0], 1u);
++            out[at] = make_uint2(k, id0 + i);
++        } else if (k == top.key && i <= top.idcut) {
++            const unsigned at = top.above + atomicAdd(&s.fill[1], 1u);
++            out[at] = make_uint2(k, id0 + i);
++        }
++    }
++    for (unsigned j = top.above + top.need + t; j < SPAN_K; j += TG) out[j] = make_uint2(0u, 0xFFFFFFFFu);
++}
++
++// Row blockIdx.x's draw from every rank's pairs (IN: [world][rows][SPAN_K], rank order): sorted, then pick().
++__device__ __forceinline__ void span_draw(const Rule* rule, const int* meta, const uint2* IN, unsigned world, unsigned rows,
++                                          unsigned* TOK) {
++    __shared__ Shared s;
++    const unsigned row = blockIdx.x, t = threadIdx.x;
++    const Rule rl = rule[row];
++    const unsigned position = static_cast<unsigned>(meta[row] + 1);
++    const unsigned n = min(world * SPAN_K, C);  // the host keeps world * SPAN_K <= C
++    uint2 c = make_uint2(0u, 0xFFFFFFFFu);
++    if (t < n) c = IN[(static_cast<size_t>(t / SPAN_K) * rows + row) * SPAN_K + t % SPAN_K];
++    s.ck[t] = c.x;
++    s.ci[t] = c.y;
++    unsigned sort_n = 32u;
++    while (sort_n < n) sort_n <<= 1;
++    __syncthreads();
++    for (unsigned k = 2; k <= sort_n; k <<= 1) {  // rows_finish's bitonic sort: key desc, id asc
++        for (unsigned j = k >> 1; j > 0; j >>= 1) {
++            const unsigned p = t ^ j;
++            if (p > t && p < sort_n) {
++                const unsigned ka = s.ck[t], kb = s.ck[p], ia = s.ci[t], ib = s.ci[p];
++                const bool a_first = ka > kb || (ka == kb && ia < ib);
++                if (a_first != ((t & k) == 0)) {
++                    s.ck[t] = kb;
++                    s.ck[p] = ka;
++                    s.ci[t] = ib;
++                    s.ci[p] = ia;
++                }
++            }
++            __syncthreads();
++        }
++    }
++    // the max is the first key; pick() reads the first top_k (each rank sent top_k real pairs, so all are real)
++    pick<false>(rl, val(s.ck[0]), 0.0f, n, position, nullptr, TOK + row, nullptr, s);
++}
++}  // namespace tf_sample
++
++// A rank's bf16 logits [rows, V] (its vocabulary from token id0): each row's top_k pairs at OUT + row * SPAN_K.
++extern "C" __global__ void __launch_bounds__(1024) tf_span_top(const __nv_bfloat16* L, unsigned V, const tf_sample::Rule* rule,
++                                                               unsigned id0, uint2* OUT) {
++    tf_sample::span_top(L, V, rule, id0, OUT);
++}
++// Row r drawn under RULE[r] at position META[r] + 1 from the gathered pairs [world][rows][SPAN_K].
++extern "C" __global__ void __launch_bounds__(1024) tf_span_draw(const tf_sample::Rule* rule, const int* meta, const uint2* IN,
++                                                                unsigned world, unsigned rows, unsigned* TOK) {
++    tf_sample::span_draw(rule, meta, IN, world, rows, TOK);
++}
+diff --git a/zig/src/core/contract/glm_decode_records.zig b/zig/src/core/contract/glm_decode_records.zig
+index ac661848c..920fcbad5 100644
+--- a/zig/src/core/contract/glm_decode_records.zig
++++ b/zig/src/core/contract/glm_decode_records.zig
+@@ -3,4 +3,7 @@ const r = @import("registry.zig");
+ pub const records = [_]r.CudaRecord{
+     .{ .launch = .{ .name = "GLM decode roce_gather_post", .symbol = "roce_gather_post", .image = "roce_gather", .threads = 512, .min_sm = 80 }, .usage = r.none },
+     .{ .launch = .{ .name = "GLM decode separate shared slot", .symbol = "tf_glm_combine_shared", .image = "glm_glue", .threads = 128, .min_sm = 80 }, .usage = r.none },
++    // TF_GLM_SAMPLE_TOPK_GATHER=1: a sampled row's local top_k and its draw from the gathered pairs (sample_span_top.cuh)
++    .{ .launch = .{ .name = "GLM decode sample span top", .symbol = "tf_span_top", .image = "sample", .threads = 1024 }, .usage = r.none },
++    .{ .launch = .{ .name = "GLM decode sample span draw", .symbol = "tf_span_draw", .image = "sample", .threads = 1024 }, .usage = r.none },
+ };
+diff --git a/zig/src/families/glm/cuda.zig b/zig/src/families/glm/cuda.zig
+index 5c7f7c7a4..1172fbf3c 100644
+--- a/zig/src/families/glm/cuda.zig
++++ b/zig/src/families/glm/cuda.zig
+@@ -33,6 +33,7 @@ pub const quant = @import("cuda_quant.zig");
+ pub const q4 = @import("cuda_q4.zig");
+ pub const ranks = @import("cuda_ranks.zig");
+ pub const sampler = @import("cuda_sampler.zig");
++pub const sample_top = @import("cuda_sample_top.zig");
+ pub const prompt_sink = @import("cuda_prompt_sink.zig");
+ pub const prompt_solo = @import("cuda_prompt_solo.zig");
+ pub const prompt_logprobs = @import("cuda_prompt_logprobs.zig");
+diff --git a/zig/src/families/glm/cuda_decode_settings.zig b/zig/src/families/glm/cuda_decode_settings.zig
+index 4e83728a4..a129ceb1d 100644
+--- a/zig/src/families/glm/cuda_decode_settings.zig
++++ b/zig/src/families/glm/cuda_decode_settings.zig
+@@ -1,4 +1,4 @@
+-//! The exact decode paths' strict, default-on switches, read before ranks agree and graphs capture.
++//! The exact decode paths' strict switches (default on unless named), read before ranks agree and graphs capture.
+ const std = @import("std");
+ pub fn sharedExpert(get: *const fn ([:0]const u8) ?[]const u8, problem: *[]const u8) !bool {
+     const v = get("TF_GLM_SHARED_EXPERT") orelse return true;
+@@ -22,3 +22,11 @@ pub fn gatherPost4(get: *const fn ([:0]const u8) ?[]const u8, problem: *[]const
+     problem.* = "TF_GLM_GATHER_POST4: 0 or 1";
+     return error.BadSetting;
+ }
++/// TF_GLM_SAMPLE_TOPK_GATHER: default off; 1 draws a sampled row with 0 < top_k <= 64 from every rank's top_k.
++pub fn sampleTopkGather(get: *const fn ([:0]const u8) ?[]const u8, problem: *[]const u8) !bool {
++    const v = get("TF_GLM_SAMPLE_TOPK_GATHER") orelse return false;
++    if (std.mem.eql(u8, v, "0")) return false;
++    if (std.mem.eql(u8, v, "1")) return true;
++    problem.* = "TF_GLM_SAMPLE_TOPK_GATHER: 0 or 1";
++    return error.BadSetting;
++}
+diff --git a/zig/src/families/glm/cuda_engine.zig b/zig/src/families/glm/cuda_engine.zig
+index bd1806652..c2ef8adec 100644
+--- a/zig/src/families/glm/cuda_engine.zig
++++ b/zig/src/families/glm/cuda_engine.zig
+@@ -220,11 +220,14 @@ pub const Engine = struct {
+         try held_shares.fill(e);
+         e.smp = try sampler.Sampler.init(d, c.vocab, fw.window_rows);
+         errdefer e.smp.deinit();
++        if (o.settings.sample_topk_gather and held.count == 1) try e.smp.enableTop(world, spans); // TF_GLM_SAMPLE_TOPK_GATHER
++        if (o.settings.sample_topk_gather and rank == 0) std.log.info("glm: sampled rows with 0 < top_k <= {d} gather each rank's top_k ({s})", .{ @import("cuda_sample_top.zig").k_max, if (e.smp.top != null) "on" else "off: one rank, a held share or an older kernel image" });
+         errdefer e.freeProfs();
+         const profiled = try prof_mod.Prof.wanted();
+         if (profiled) for (&e.profs) |*p| {
+             p.* = try prof_mod.Prof.init(d, io);
+         };
++        if (profiled) e.smp.stats = .{ .io = io, .rank = e.share.rank }; // sampled draws: path, rows, bytes, time
+         if (profiled) for (&e.prompt_profs, 0..) |*p, bucket| {
+             p.* = try prof_mod.Prof.init(d, io);
+             p.*.?.every = 4;
+diff --git a/zig/src/families/glm/cuda_env_test.zig b/zig/src/families/glm/cuda_env_test.zig
+index a5033baba..2c9ff08cb 100644
+--- a/zig/src/families/glm/cuda_env_test.zig
++++ b/zig/src/families/glm/cuda_env_test.zig
+@@ -23,6 +23,7 @@ const switches = [_]Name{
+     .{ .name = "TF_GLM_GATHER_POST", .default = true },
+     .{ .name = "TF_GLM_GATHER_POST4" },
+     .{ .name = "TF_GLM_SHARED_EXPERT", .default = true },
++    .{ .name = "TF_GLM_SAMPLE_TOPK_GATHER" },
+     .{ .name = "TF_GLM_MOE_DIRECT" },
+     .{ .name = "TF_GLM_DFLASH2_ONE_SYNC" },
+     .{ .name = "TF_GLM_WIDE_EXPERT_TILE" },
+diff --git a/zig/src/families/glm/cuda_rank_settings_test.zig b/zig/src/families/glm/cuda_rank_settings_test.zig
+index 8d62747ff..7452c1d34 100644
+--- a/zig/src/families/glm/cuda_rank_settings_test.zig
++++ b/zig/src/families/glm/cuda_rank_settings_test.zig
+@@ -145,3 +145,38 @@ test "GLM shared expert: strict default-on setting and every-rank agreement" {
+     const all = [_]Fingerprint{ Fingerprint.of(2, 0, .{}, 8192, true, @splat(0), @splat(0), @splat(0)), Fingerprint.of(2, 1, off, 8192, true, @splat(0), @splat(0), @splat(0)) };
+     try std.testing.expectEqual(Mismatch{ .field = .shared_expert, .rank = 1 }, mismatch(&all).?);
+ }
++
++test "TF_GLM_SAMPLE_TOPK_GATHER: off by default, 0 or 1, and every rank must agree" {
++    const Reader = struct {
++        fn absent(_: [:0]const u8) ?[]const u8 {
++            return null;
++        }
++        fn on(key: [:0]const u8) ?[]const u8 {
++            return if (std.mem.eql(u8, key, "TF_GLM_SAMPLE_TOPK_GATHER")) "1" else null;
++        }
++        fn off(key: [:0]const u8) ?[]const u8 {
++            return if (std.mem.eql(u8, key, "TF_GLM_SAMPLE_TOPK_GATHER")) "0" else null;
++        }
++        fn bad(key: [:0]const u8) ?[]const u8 {
++            return if (std.mem.eql(u8, key, "TF_GLM_SAMPLE_TOPK_GATHER")) "yes" else null;
++        }
++        fn blank(key: [:0]const u8) ?[]const u8 {
++            return if (std.mem.eql(u8, key, "TF_GLM_SAMPLE_TOPK_GATHER")) " " else null;
++        }
++    };
++    var problem: []const u8 = "";
++    try std.testing.expect(!(try Settings.read(Reader.absent, &problem)).sample_topk_gather);
++    try std.testing.expect(!(try Settings.read(Reader.blank, &problem)).sample_topk_gather);
++    try std.testing.expect(!(try Settings.read(Reader.off, &problem)).sample_topk_gather);
++    const on = try Settings.read(Reader.on, &problem);
++    try std.testing.expect(on.sample_topk_gather);
++    try std.testing.expectError(error.BadSetting, Settings.read(Reader.bad, &problem));
++    try std.testing.expectEqualStrings("TF_GLM_SAMPLE_TOPK_GATHER: 0 or 1", problem);
++    // default off: the fingerprint is what it was apart from its layout number
++    const off = Fingerprint.of(4, 0, .{}, 8192, true, @splat(0), @splat(0), @splat(0));
++    try std.testing.expectEqual(@as(u32, 0), off.sample_topk_gather);
++    var all = [_]Fingerprint{ off, Fingerprint.of(4, 1, .{}, 8192, true, @splat(0), @splat(0), @splat(0)), Fingerprint.of(4, 2, on, 8192, true, @splat(0), @splat(0), @splat(0)), Fingerprint.of(4, 3, .{}, 8192, true, @splat(0), @splat(0), @splat(0)) };
++    try std.testing.expectEqual(Mismatch{ .field = .sample_topk_gather, .rank = 2 }, mismatch(&all).?);
++    for (&all, 0..) |*f, r| f.* = Fingerprint.of(4, r, on, 8192, true, @splat(0), @splat(0), @splat(0));
++    try std.testing.expect(mismatch(&all) == null);
++}
+diff --git a/zig/src/families/glm/cuda_ranks.zig b/zig/src/families/glm/cuda_ranks.zig
+index b1ff206be..b41c82665 100644
+--- a/zig/src/families/glm/cuda_ranks.zig
++++ b/zig/src/families/glm/cuda_ranks.zig
+@@ -38,6 +38,7 @@ pub const Settings = struct {
+     graphs: bool = false, // TF_GLM_GRAPHS: 1 (verify windows as CUDA graphs, cuda_window_graph) or 0
+     draft_split: bool = false, // TF_GLM_DRAFT_SPLIT=1: three ranks or more split the drafter MLP without TF_ROCE=1
+     dflash2_one_sync: bool = false, // TF_GLM_DFLASH2_ONE_SYNC=1: one wait, then the same two downloads
++    sample_topk_gather: bool = false, // TF_GLM_SAMPLE_TOPK_GATHER=1: a sampled row with 0 < top_k <= 64 gathers each rank's top_k, not its logits
+ 
+     /// Whether three ranks or more split the DFlash2 drafter's MLP (dflash.mlpSplit's `wide`); two ranks always do.
+     pub fn draftWide(s: Settings) bool {
+@@ -60,6 +61,7 @@ pub const Settings = struct {
+         s.shared_expert = try @import("cuda_decode_settings.zig").sharedExpert(get, problem);
+         s.gather_post = try @import("cuda_decode_settings.zig").gatherPost(get, problem);
+         s.gather_post4 = try @import("cuda_decode_settings.zig").gatherPost4(get, problem);
++        s.sample_topk_gather = try @import("cuda_decode_settings.zig").sampleTopkGather(get, problem);
+         if (get("TF_GLM_PROMPT_K")) |v| {
+             if (std.mem.eql(u8, v, "shape")) s.prompt_fixed_k = true else if (!std.mem.eql(u8, v, "one")) {
+                 problem.* = "TF_GLM_PROMPT_K: one or shape";
+@@ -255,7 +257,7 @@ pub fn toolPieces(s: *Settings, comptime get: *const fn ([:0]const u8) ?[]const
+ 
+ /// What every rank must agree on, as bytes the communicator carries.
+ pub const Fingerprint = extern struct {
+-    layout: u32 = 26, // this struct's version (25, plus dflash2_one_sync)
++    layout: u32 = 27, // this struct's version (24, plus dflash2_one_sync, gather_post4 and sample_topk_gather)
+     world: u32,
+     rank: u32,
+     kv8: u32 = 0,
+@@ -287,6 +289,7 @@ pub const Fingerprint = extern struct {
+     shared_expert: u32 = 1,
+     gather_post: u32 = 1,
+     gather_post4: u32 = 0, // TF_GLM_GATHER_POST4=1 at three ranks or more: every rank posts in the gather tail alike
++    sample_topk_gather: u32 = 0, // TF_GLM_SAMPLE_TOPK_GATHER: a sampled row's collective (all-gather or broadcasts) is every rank's
+     bits: u32 = 16 << 8 | 16, // TF_GLM_DENSE_BITS << 8 | TF_GLM_HEAD_BITS: every rank's matmuls read the same codes
+     capacity: u64, // tokens a sequence holds
+     heat_high: f64, // the heat bands in degrees (0 and 0: off): every rank must wait alike
+@@ -329,6 +332,7 @@ pub const Fingerprint = extern struct {
+         shared_expert,
+         gather_post,
+         gather_post4,
++        sample_topk_gather,
+         bits,
+         capacity,
+         heat_high,
+@@ -377,6 +381,7 @@ pub const Fingerprint = extern struct {
+             .shared_expert = @intFromBool(s.shared_expert),
+             .gather_post = @intFromBool(s.gather_post),
+             .gather_post4 = @intFromBool(s.gather_post4 and world >= 3), // two ranks fold in the tail whatever it says
++            .sample_topk_gather = @intFromBool(s.sample_topk_gather),
+             .bits = @as(u32, s.dense_bits) << 8 | s.head_bits,
+             .capacity = capacity,
+             .heat_high = if (s.heat) |b| b.high_c else 0,
+@@ -427,6 +432,7 @@ pub fn mismatch(all: []const Fingerprint) ?Mismatch {
+             "shared_expert",
+             "gather_post",
+             "gather_post4",
++            "sample_topk_gather",
+             "bits",
+             "capacity",
+             "heat_high",
+@@ -559,6 +565,7 @@ fn explain(f: Fingerprint.Field) []const u8 {
+         .shared_expert => "TF_GLM_SHARED_EXPERT",
+         .gather_post => "TF_GLM_GATHER_POST",
+         .gather_post4 => "TF_GLM_GATHER_POST4 at three ranks or more",
++        .sample_topk_gather => "TF_GLM_SAMPLE_TOPK_GATHER",
+         .bits => "TF_GLM_DENSE_BITS or TF_GLM_HEAD_BITS",
+         .capacity => "the sequence capacity (the context)",
+         .heat_high => "TF_HEAT_HIGH",
+diff --git a/zig/src/families/glm/cuda_sample_top.zig b/zig/src/families/glm/cuda_sample_top.zig
+new file mode 100644
+index 000000000..33b22f5a5
+--- /dev/null
++++ b/zig/src/families/glm/cuda_sample_top.zig
+@@ -0,0 +1,324 @@
++//! TF_GLM_SAMPLE_TOPK_GATHER=1: a sampled row with 0 < top_k <= k_max is drawn from every rank's local top_k.
++//!
++//! The full path broadcasts every rank's BF16 vocabulary columns (154,880 a row) so each rank holds whole rows, then
++//! draws. A top_k draw reads only the row's top_k candidates in (key(logit * 1/T) desc, token id asc) order and the
++//! row's max, which is the first of them. Each rank selects its own columns' top_k in that order (sample.cu
++//! tf_span_top, the first_block select), the ranks all-gather those (key, token id) pairs (k_max a row, 8 bytes each),
++//! and every rank sorts the world * k_max pairs and runs sample.cu's pick() on them (tf_span_draw). Any token of the
++//! global top_k has fewer than top_k tokens before it on its own rank, so it is in that rank's top_k: the sorted
++//! union's first top_k are the whole row's, in the same order, and its first key is the row's max. pick() then sees
++//! the same inputs as tf_draw_rows_finish / gpu_sample give it on whole rows, and draws the same token.
++const std = @import("std");
++const cuda = @import("cuda");
++const lanes = @import("lanes");
++const Rule = cuda.sample.Rule;
++
++/// The most candidates a rank sends a row (sample_span_top.cuh SPAN_K): top_k past it takes the whole rows.
++pub const k_max = 64;
++/// sample.cu's C: the candidates one draw block sorts, so world * k_max must fit (16 ranks, ranks.max_world).
++pub const block_candidates = 1024;
++
++/// One candidate as the gather carries it (CUDA uint2): the draw's order key of logit * 1/T, then the token id.
++pub const Pair = extern struct { key: u32, id: u32 };
++
++/// The empty pair a rank pads its k_max slots with: past every real candidate in the order.
++pub const empty: Pair = .{ .key = 0, .id = 0xFFFF_FFFF };
++
++/// Whether a row under `r` may take the top_k gather: 0 < top_k <= k_max (top_k 0, or wider, reads whole rows).
++pub fn eligible(r: Rule) bool {
++    return r.top_k > 0 and r.top_k <= k_max;
++}
++
++/// Whether every one of `rules` may.
++pub fn allEligible(rules: []const Rule) bool {
++    if (rules.len == 0) return false;
++    for (rules) |r| if (!eligible(r)) return false;
++    return true;
++}
++
++/// Whether a world of `world` ranks (each one vocabulary span of at least k_max) can take the gather at all.
++pub fn fits(world: usize, min_span: usize) bool {
++    return world >= 2 and world * k_max <= block_candidates and min_span >= k_max;
++}
++
++/// The bytes one rank sends for `rows` rows.
++pub fn rankBytes(rows: usize) usize {
++    return rows * k_max * @sizeOf(Pair);
++}
++
++/// The index of rank `q`'s candidate `j` of row `row` in the gathered [world][rows][k_max] pairs.
++pub fn slot(q: usize, rows: usize, row: usize, j: usize) usize {
++    return (q * rows + row) * k_max + j;
++}
++
++/// The kernels and the gather's buffer, made at startup when the switch is on (null otherwise: the full path).
++pub const Span = struct {
++    top_fn: cuda.Function,
++    draw_fn: cuda.Function,
++    pairs: cuda.DeviceBuffer, // Pair [world][rows][k_max]
++    world: usize,
++    rows: usize,
++
++    /// The span kernels from sample.cu's module and the pairs for `rows` rows; null in a kernel image without them.
++    pub fn init(d: *const cuda.Driver, mod: cuda.Module, world: usize, rows: usize) !?Span {
++        const top_fn = mod.function("tf_span_top") catch return null;
++        const draw_fn = mod.function("tf_span_draw") catch return null;
++        const pairs = try cuda.DeviceBuffer.alloc(d, world * rankBytes(rows));
++        return .{ .top_fn = top_fn, .draw_fn = draw_fn, .pairs = pairs, .world = world, .rows = rows };
++    }
++
++    pub fn deinit(s: *Span) void {
++        s.pairs.free();
++    }
++
++    /// `rows` rows of this rank's logits (bf16 [rows][span], span from token `id0`) -> `tok`, rules and meta uploaded.
++    pub fn draw(s: *const Span, stream: cuda.Stream, lib: *const cuda.nccl.Library, comm: cuda.nccl.Comm, rank: usize, logits: u64, span: usize, id0: usize, rule: u64, meta: u64, tok: u64, rows: usize) !void {
++        std.debug.assert(rows >= 1 and rows <= s.rows and rank < s.world);
++        const bytes = rankBytes(rows);
++        const mine = s.pairs.ptr + rank * bytes;
++        var a: cuda.Args = .{};
++        inline for (.{ logits, @as(u32, @intCast(span)), rule, @as(u32, @intCast(id0)), mine }) |v| a.add(v);
++        try cuda.launch.launch(s.top_fn, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 1024 } }, stream, &a);
++        try lib.check(lib.api.ncclAllGather(mine, s.pairs.ptr, bytes, .u8, comm, stream.handle), "ncclAllGather");
++        var b: cuda.Args = .{};
++        inline for (.{ rule, meta, s.pairs.ptr, @as(u32, @intCast(s.world)), @as(u32, @intCast(rows)), tok }) |v| b.add(v);
++        try cuda.launch.launch(s.draw_fn, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 1024 } }, stream, &b);
++    }
++};
++
++/// TF_GLM_PROF=1: sampled draws by path (whole rows, top_k pairs), their rows, the bytes a rank's gather receives
++/// and the draw's wall time (gather, kernels, the token download), logged every `every` draws.
++pub const Stats = struct {
++    io: std.Io,
++    rank: usize,
++    every: u64 = 256,
++    calls: [2]u64 = @splat(0),
++    rows: [2]u64 = @splat(0),
++    bytes: [2]u64 = @splat(0),
++    ns: [2]i96 = @splat(0),
++
++    pub fn now(st: *const Stats) i96 {
++        return std.Io.Clock.awake.now(st.io).toNanoseconds();
++    }
++
++    /// One draw of `rows` rows on the top_k path (`top`) or whole rows, `bytes` received, begun at `t0`.
++    pub fn note(st: *Stats, top: bool, rows: usize, bytes: usize, t0: i96) void {
++        const p = @intFromBool(top);
++        st.calls[p] += 1;
++        st.rows[p] += rows;
++        st.bytes[p] += bytes;
++        st.ns[p] += st.now() - t0;
++        if ((st.calls[0] + st.calls[1]) % st.every != 0) return;
++        var buf: [320]u8 = undefined;
++        var w: std.Io.Writer = .fixed(&buf);
++        w.print("glm prof sample rank={d}", .{st.rank}) catch {};
++        for ([_][]const u8{ "whole", "topk" }, 0..) |name, i| if (st.calls[i] > 0) {
++            const c: f64 = @floatFromInt(st.calls[i]);
++            w.print(" {s}: {d} draws, {d:.1} rows, {d:.1} KB in, {d:.3} ms a draw;", .{ name, st.calls[i], @as(f64, @floatFromInt(st.rows[i])) / c, @as(f64, @floatFromInt(st.bytes[i])) / c / 1e3, @as(f64, @floatFromInt(st.ns[i])) / c / 1e6 }) catch {};
++        };
++        std.log.info("{s}", .{w.buffered()});
++        st.* = .{ .io = st.io, .rank = st.rank, .every = st.every };
++    }
++};
++
++// ---- host model of the two kernels (tests): the same order, layout and pick() as sample.cu ----
++
++const key = lanes.gpu_rule.key;
++
++fn val(k: u32) f32 {
++    return @bitCast(if (k & 0x8000_0000 != 0) k & 0x7FFF_FFFF else ~k);
++}
++
++fn before(_: void, a: Pair, b: Pair) bool {
++    return a.key > b.key or (a.key == b.key and a.id < b.id);
++}
++
++/// tf_span_top on one row: this rank's columns (`row`, bf16 values as f32) under 1/T, top `k` pairs, then empties.
++pub fn spanTop(gpa: std.mem.Allocator, row: []const f32, inv_t: f32, id0: u32, k: u32, out: *[k_max]Pair) !void {
++    const all = try gpa.alloc(Pair, row.len);
++    defer gpa.free(all);
++    for (all, row, 0..) |*p, v, i| p.* = .{ .key = key(v * inv_t), .id = id0 + @as(u32, @intCast(i)) };
++    std.mem.sort(Pair, all, {}, before);
++    const n = @min(@min(k, k_max), all.len);
++    @memcpy(out[0..n], all[0..n]);
++    @memset(out[n..], empty);
++}
++
++/// tf_span_draw's candidates for `row`: the gathered pairs of every rank, sorted (key desc, id asc).
++pub fn merged(gathered: []const Pair, world: usize, rows: usize, row: usize, out: []Pair) []Pair {
++    const n = @min(world * k_max, block_candidates);
++    for (0..n) |i| out[i] = gathered[slot(i / k_max, rows, row, i % k_max)];
++    std.mem.sort(Pair, out[0..n], {}, before);
++    return out[0..n];
++}
++
++/// sample.cu's pick() for a top_k rule over sorted candidates whose first is the row's max.
++pub fn pick(cands: []const Pair, r: Rule, position: u32) u32 {
++    std.debug.assert(r.top_k > 0);
++    const m = val(cands[0].key);
++    const n: usize = @min(cands.len, r.top_k);
++    var norm: f32 = 0;
++    for (cands[0..n]) |c| norm += @exp(val(c.key) - m);
++    var keep: usize = n;
++    if (r.top_p > 0 and r.top_p < 1) {
++        var cum: f32 = 0;
++        for (cands[0..n], 0..) |c, j| {
++            cum += @exp(val(c.key) - m) / norm;
++            if (cum >= r.top_p) {
++                keep = j + 1;
++                break;
++            }
++        }
++    }
++    if (r.min_log > -std.math.inf(f32)) {
++        const floor = m + r.min_log;
++        var j: usize = 0;
++        while (j < keep and val(cands[j].key) >= floor) j += 1;
++        keep = j;
++    }
++    var best: usize = 0;
++    var best_score = -std.math.inf(f32);
++    for (cands[0..keep], 0..) |c, at| {
++        const score = val(c.key) - @log(-@log(lanes.gpu_rule.uniform24(r.seed, position, c.id)));
++        if (score > best_score) {
++            best = at;
++            best_score = score;
++        }
++    }
++    return cands[best].id;
++}
++
++const t = std.testing;
++
++/// A bf16 value as f32 (the logits the draw reads), from a few levels so rows hold many exact ties.
++fn bf16Of(x: f32) f32 {
++    const b: u32 = @bitCast(x);
++    return @bitCast(b & 0xFFFF_0000);
++}
++
++fn fillRow(rand: std.Random, row: []f32, levels: u32) void {
++    for (row) |*v| {
++        const lvl: f32 = @floatFromInt(rand.uintLessThan(u32, levels));
++        const lift: f32 = if (rand.uintLessThan(u32, 50) == 0) 9.0 else 0.0;
++        v.* = bf16Of(lvl * 0.37 - 12.0 + lift);
++    }
++}
++
++/// Spans as glm/shard.zig cuts them: `world` nearly even, the first ones one wider.
++fn spans(vocab: usize, world: usize, out: [][2]usize) [][2]usize {
++    var lo: usize = 0;
++    for (out[0..world], 0..) |*s, q| {
++        const w = vocab / world + @intFromBool(q < vocab % world);
++        s.* = .{ lo, lo + w };
++        lo += w;
++    }
++    return out[0..world];
++}
++
++fn gatherRows(rows_v: []const []const f32, inv_t: f32, k: u32, sp: []const [2]usize, gathered: []Pair) !void {
++    const rows = rows_v.len;
++    for (sp, 0..) |s, q| for (rows_v, 0..) |row, r| {
++        const at = slot(q, rows, r, 0);
++        try spanTop(t.allocator, row[s[0]..s[1]], inv_t, @intCast(s[0]), k, gathered[at..][0..k_max]);
++    };
++}
++
++test "GLM sample top-k gather: the merged ranks' top_k is the whole row's, in its order, ties to the lower id" {
++    var prng = std.Random.DefaultPrng.init(0x5eed);
++    const rand = prng.random();
++    const vocab = 3001;
++    var row: [vocab]f32 = undefined;
++    var buf: [4][2]usize = undefined;
++    var gathered: [4 * k_max]Pair = undefined;
++    var cands: [block_candidates]Pair = undefined;
++    for ([_]usize{ 2, 3, 4 }) |world| for ([_]u32{ 1, 2, 20, 33, 64 }) |k| for ([_]u32{ 3, 40, 4000 }) |levels| for (0..8) |_| {
++        fillRow(rand, &row, levels);
++        const sp = spans(vocab, world, &buf);
++        const inv_t: f32 = 1.0 / 0.7;
++        try gatherRows(&.{&row}, inv_t, k, sp, gathered[0 .. world * k_max]);
++        const got = merged(gathered[0 .. world * k_max], world, 1, 0, &cands);
++        // the whole row in the draw's order
++        var whole: [vocab]Pair = undefined;
++        for (&whole, row, 0..) |*p, v, i| p.* = .{ .key = key(v * inv_t), .id = @intCast(i) };
++        std.mem.sort(Pair, &whole, {}, before);
++        try t.expectEqualSlices(Pair, whole[0..k], got[0..k]);
++        try t.expectEqual(whole[0].key, got[0].key); // the row's max is the first key
++        // an exact tie straddling a rank boundary still goes to the lower global id
++        for (got[0 .. k - 1], got[1..k]) |a, b| try t.expect(a.key > b.key or (a.key == b.key and a.id < b.id));
++    };
++}
++
++test "GLM sample top-k gather: a tie group cut at top_k keeps the lowest ids across ranks" {
++    // every column ties: the top_k is ids 0..k-1, all on rank 0, though every rank sends k candidates
++    var row: [256]f32 = @splat(1.5);
++    var buf: [4][2]usize = undefined;
++    var gathered: [4 * k_max]Pair = undefined;
++    var cands: [block_candidates]Pair = undefined;
++    const sp = spans(row.len, 4, &buf);
++    try gatherRows(&.{&row}, 1.0, 20, sp, &gathered);
++    const got = merged(&gathered, 4, 1, 0, &cands);
++    for (got[0..20], 0..) |p, i| try t.expectEqual(@as(u32, @intCast(i)), p.id);
++    // a later rank's larger value comes first even when its id is the largest
++    row[255] = 2.0;
++    row[64] = 2.0;
++    try gatherRows(&.{&row}, 1.0, 20, sp, &gathered);
++    const again = merged(&gathered, 4, 1, 0, &cands);
++    try t.expectEqual(@as(u32, 64), again[0].id);
++    try t.expectEqual(@as(u32, 255), again[1].id);
++    try t.expectEqual(@as(u32, 0), again[2].id);
++    // the empty pairs sort after every real candidate
++    try t.expect(before({}, .{ .key = key(-std.math.inf(f32)), .id = 0xFFFF_FFFE }, empty));
++}
++
++test "GLM sample top-k gather: seeded draws match the whole-row host sampler (gpu_rule) at T, top_p and min_p" {
++    var prng = std.Random.DefaultPrng.init(42);
++    const rand = prng.random();
++    const vocab = 154880 / 40; // GLM's vocabulary, scaled down
++    const rows = 3;
++    var data: [rows][vocab]f32 = undefined;
++    var buf: [4][2]usize = undefined;
++    var gathered: [4 * rows * k_max]Pair = undefined;
++    var cands: [block_candidates]Pair = undefined;
++    var draws: usize = 0;
++    for ([_]usize{ 2, 4 }) |world| for ([_]u32{ 1, 8, 20, 64 }) |k| for ([_]f64{ 0.3, 0.7, 1.0, 1.6 }) |temp| for ([_]f64{ 1.0, 0.95, 0.5 }) |top_p| for ([_]f64{ 0.0, 0.05 }) |min_p| {
++        for (&data) |*row| fillRow(rand, row, if (rand.boolean()) 30 else 2000);
++        const s: lanes.sampling.Sampling = .{ .seed = rand.int(u64) >> 1, .temperature = temp, .top_k = k, .top_p = top_p, .min_p = min_p };
++        const r = cuda.sample.rule(s);
++        try t.expect(eligible(r));
++        const sp = spans(vocab, world, &buf);
++        const views = [rows][]const f32{ &data[0], &data[1], &data[2] };
++        try gatherRows(&views, r.inv_t, k, sp, gathered[0 .. world * rows * k_max]);
++        for (0..rows) |row| {
++            const position: u32 = @intCast(1000 + row);
++            const got = pick(merged(gathered[0 .. world * rows * k_max], world, rows, row, &cands), r, position);
++            const want = try lanes.gpu_rule.sample(t.allocator, &data[row], s, position, null);
++            try t.expectEqual(want, got);
++            draws += 1;
++        }
++    };
++    try t.expectEqual(@as(usize, 2 * 4 * 4 * 3 * 2 * rows), draws);
++}
++
++test "GLM sample top-k gather: which rows and worlds take it" {
++    const base = cuda.sample.rule(lanes.sampling.Sampling{ .seed = 1, .temperature = 0.7, .top_k = 20 });
++    try t.expect(eligible(base));
++    var r = base;
++    for ([_]u32{ 0, 65, 1024, 1025 }) |k| {
++        r.top_k = k;
++        try t.expect(!eligible(r)); // top_k off or past k_max: whole rows
++    }
++    r.top_k = k_max;
++    try t.expect(eligible(r));
++    try t.expect(allEligible(&.{ base, r }));
++    r.top_k = 0;
++    try t.expect(!allEligible(&.{ base, r }));
++    try t.expect(!allEligible(&.{}));
++    try t.expect(!fits(1, 154880)); // one rank gathers nothing
++    try t.expect(fits(2, 77440) and fits(4, 38720) and fits(16, 9680));
++    try t.expect(!fits(17, 9110)); // past one draw block's candidates
++    try t.expect(!fits(4, 63)); // a span narrower than k_max could not fill its slots
++    // the wire: 8 bytes a pair, k_max a row; 28 rows send 14 KiB a rank where the broadcasts move 8.7 MB
++    try t.expectEqual(@as(usize, 8), @sizeOf(Pair));
++    try t.expectEqual(@as(usize, 28 * 64 * 8), rankBytes(28));
++    try t.expectEqual(@as(usize, (2 * 5 + 3) * 64 + 7), slot(2, 5, 3, 7));
++}
+diff --git a/zig/src/families/glm/cuda_sampler.zig b/zig/src/families/glm/cuda_sampler.zig
+index b23d0b3c3..3e992f9df 100644
+--- a/zig/src/families/glm/cuda_sampler.zig
++++ b/zig/src/families/glm/cuda_sampler.zig
+@@ -5,6 +5,7 @@ const cuda = @import("cuda");
+ const lanes = @import("lanes");
+ const Span = @import("cuda_shard.zig").Span;
+ const Exchange = @import("cuda_forward.zig").Exchange;
++const sample_top = @import("cuda_sample_top.zig");
+ 
+ pub const Sampling = lanes.Sampling;
+ 
+@@ -48,8 +49,14 @@ pub fn stagingBytes(vocab: usize, rows: usize) usize {
+ 
+ /// Gather the packed forward's vocabulary shards and draw all sampled rows on each rank.
+ pub fn drawShared(e: *@import("cuda_engine.zig").Engine, logits: u64, plan: *const RowRules, out: []u32) !void {
+-    try e.smp.gather(e.stream, e.exchange(), e.spans, &.{.{ .rank = e.share.rank, .logits = logits }}, plan.len, e.smp.stage.ptr, e.smp.full.ptr);
+-    try e.smp.drawRows(e.stream, plan, out);
++    const mine = [_]Local{.{ .rank = e.share.rank, .logits = logits }};
++    const t0 = if (e.smp.stats) |*st| st.now() else 0;
++    const top = try e.smp.drawTop(e.stream, e.exchange(), e.spans, &mine, plan, out);
++    if (!top) {
++        try e.smp.gather(e.stream, e.exchange(), e.spans, &mine, plan.len, e.smp.stage.ptr, e.smp.full.ptr);
++        try e.smp.drawRows(e.stream, plan, out);
++    }
++    e.smp.noteDraw(top, e.spans, &mine, plan.len, t0);
+     try e.checkGathers();
+ }
+ 
+@@ -67,6 +74,10 @@ pub const Sampler = struct {
+     meta: cuda.DeviceBuffer,
+     tok: cuda.DeviceBuffer,
+     waiter: cuda.host_wait.Waiter = .{}, // TF_CUDA_HOST_WFE: the draws' parked waits
++    /// TF_GLM_SAMPLE_TOPK_GATHER=1 at TP>1: rows with 0 < top_k <= 64 gather each rank's top_k (null: whole rows).
++    top: ?sample_top.Span = null,
++    /// TF_GLM_PROF=1: each sampled draw's path, rows, bytes received and time.
++    stats: ?sample_top.Stats = null,
+ 
+     pub fn init(d: *const cuda.Driver, vocab: usize, rows: usize) !Sampler {
+         var m = try cuda.Module.load(d, cuda.kernels.sample);
+@@ -88,6 +99,7 @@ pub const Sampler = struct {
+ 
+     pub fn deinit(s: *Sampler) void {
+         s.waiter.deinit();
++        if (s.top) |*x| x.deinit();
+         s.tok.free();
+         s.meta.free();
+         s.rule.free();
+@@ -106,8 +118,58 @@ pub const Sampler = struct {
+         args.add(@as(u64, 0));
+     }
+ 
++    /// TF_GLM_SAMPLE_TOPK_GATHER=1 on every rank (ranks agree on it): the top_k gather's kernels and pairs.
++    pub fn enableTop(s: *Sampler, world: usize, spans: []const Span) !void {
++        var narrowest: usize = std.math.maxInt(usize);
++        for (spans) |x| narrowest = @min(narrowest, x.len());
++        if (!sample_top.fits(world, narrowest)) return;
++        s.top = try sample_top.Span.init(s.d, s.module, world, s.rows);
++        if (s.top == null) std.log.warn("glm: TF_GLM_SAMPLE_TOPK_GATHER=1, but this kernel image has no tf_span_top; sampled rows gather whole", .{});
++    }
++
++    /// Every row of `plan` drawn from the ranks' gathered top_k when all may (true), else nothing done (false).
++    pub fn drawTop(s: *Sampler, stream: cuda.Stream, exchange: Exchange, spans: []const Span, mine: []const Local, plan: *const RowRules, out: []u32) !bool {
++        const x = s.top orelse return false;
++        const n = switch (exchange) {
++            .nccl => |v| v,
++            .local => return false, // the held shares meet in this process: nothing crosses a wire
++        };
++        const rows = plan.len;
++        if (mine.len != 1 or spans.len != x.world or rows == 0 or rows > x.rows or out.len < rows) return false;
++        if (!sample_top.allEligible(plan.rules[0..rows])) return false;
++        std.debug.assert(rows <= s.rows);
++        const span = spans[mine[0].rank];
++        try s.rule.uploadAsync(0, std.mem.sliceAsBytes(plan.rules[0..rows]), stream.handle);
++        try s.meta.uploadAsync(0, std.mem.sliceAsBytes(plan.meta[0..rows]), stream.handle);
++        try x.draw(stream, n.lib, n.comm, mine[0].rank, mine[0].logits, span.len(), span.lo, s.rule.ptr, s.meta.ptr, s.tok.ptr, rows);
++        try stream.synchronize();
++        try s.tok.download(0, std.mem.sliceAsBytes(out[0..rows]));
++        return true;
++    }
++
++    /// TF_GLM_PROF=1's record of one draw: the bytes this rank's gather received on the path it took.
++    pub fn noteDraw(s: *Sampler, top: bool, spans: []const Span, mine: []const Local, rows: usize, t0: i96) void {
++        const st = if (s.stats) |*x| x else return;
++        var own: usize = 0;
++        for (mine) |l| own += spans[l.rank].len();
++        const bytes = if (top) (spans.len - 1) * sample_top.rankBytes(rows) else rows * (s.vocab - own) * 2;
++        st.note(top, rows, bytes, t0);
++    }
++
+     /// `rows` rows of `mine` -> `out`, tokens at positions first, first + 1, ...; `spans`: every rank's, rank order.
+     pub fn draw(s: *Sampler, stream: cuda.Stream, exchange: Exchange, spans: []const Span, mine: []const Local, rows: usize, first: u64, r: Rule, out: []u32) !void {
++        const t0 = if (s.stats) |*st| st.now() else 0;
++        const top = s.top != null and sample_top.eligible(r) and blk: {
++            var plan: RowRules = .{};
++            plan.append(rows, first, r);
++            break :blk try s.drawTop(stream, exchange, spans, mine, &plan, out);
++        };
++        if (!top) try s.drawWhole(stream, exchange, spans, mine, rows, first, r, out);
++        s.noteDraw(top, spans, mine, rows, t0);
++    }
++
++    /// `draw` from whole rows: every rank's columns gathered into `full`, then the draw.
++    fn drawWhole(s: *Sampler, stream: cuda.Stream, exchange: Exchange, spans: []const Span, mine: []const Local, rows: usize, first: u64, r: Rule, out: []u32) !void {
+         try s.gather(stream, exchange, spans, mine, rows, s.stage.ptr, s.full.ptr);
+         // Structured draws use drawFull after applying their per-row masks.
+         if (r.top_k == 0) return s.drawFull(stream, rows, first, r, out);
+@@ -265,3 +327,7 @@ test "GLM sampler PROB output is absent from storage and launch" {
+         for (expected, 0..) |value, i| try std.testing.expectEqual(@as(?u64, value), args.integer(i));
+     }
+ }
++
++test {
++    _ = sample_top;
++}
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index d3388d195..bdab08e1f 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -263,6 +263,7 @@ const stock_rules = [_]Rule{
+     .{ .name = "TF_GLM_GATHER_POST", .scope = .glm, .kind = .flag, .forms = "0 or 1 (default 1)" },
+     .{ .name = "TF_GLM_GATHER_POST4", .scope = .glm, .kind = .flag, .forms = "0 or 1 (default 0; 1 also folds and posts in the RoCE gather tail at three ranks or more)" },
+     .{ .name = "TF_GLM_SHARED_EXPERT", .scope = .glm, .kind = .flag, .forms = "0 or 1 (default 1)" },
++    .{ .name = "TF_GLM_SAMPLE_TOPK_GATHER", .scope = .glm, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_GLM_MOE_DIRECT", .scope = .glm, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_GLM_DFLASH2_ONE_SYNC", .scope = .glm, .kind = .flag, .forms = "0 or 1 (default 0; one synchronization before the same two DFlash2 readback downloads)" },
+     .{ .name = "TF_GLM_DFLASH2_LOG", .scope = .glm, .kind = .u64, .forms = "a whole unsigned 64-bit round count (0 logs no drafts)" },
+-- 
+2.43.0
+

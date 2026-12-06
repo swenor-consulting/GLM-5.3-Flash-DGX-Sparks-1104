@@ -1,0 +1,13 @@
+[Unit]
+Description=GB10 GPU clock cap by temperature (CAP_HIGH while cool, CAP_SAFE above HOT); see /usr/local/sbin/gb10-thermal-guard
+After=nvidia-persistenced.service gb10-clock-cap.service
+Wants=nvidia-persistenced.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/gb10-thermal-guard
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

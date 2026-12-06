@@ -1,0 +1,88 @@
+From 277b7ed81203a0f7d498d1af4c02caa69c2ddcdd Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sat, 5 Dec 2026 18:35:53 -0400
+Subject: [PATCH 06/10] glm cuda: DFlash2 result downloads wait through the
+ engine's TF_CUDA_HOST_WFE waiter
+
+xchg4's downloadResults (TF_GLM_DFLASH2_ONE_SYNC) called e.stream.synchronize()
+directly, bypassing wfe's waiter on the same readback. Both waits now go
+through e.waiter.synchronize(e.stream), which ends in the stream's synchronize,
+so ONE_SYNC is one wait and one WFE marker a round (two without it). The host
+test's fake engine carries a counting wrapper around the real Waiter and
+checks two waits without ONE_SYNC and one with it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ zig/glm_dflash_host.zig               | 19 ++++++++++++++++++-
+ zig/src/families/glm/dflash_block.zig |  6 ++++--
+ 2 files changed, 22 insertions(+), 3 deletions(-)
+
+diff --git a/zig/glm_dflash_host.zig b/zig/glm_dflash_host.zig
+index fe612ad8d..2bed5bffb 100644
+--- a/zig/glm_dflash_host.zig
++++ b/zig/glm_dflash_host.zig
+@@ -507,7 +507,18 @@ fn topValue() [3]u32 {
+     return .{ 7, 1, 2449117 };
+ }
+ 
++/// The real host_wait.Waiter (on this host its synchronize is the stream's), with its calls counted.
++const CountingWaiter = struct {
++    inner: cuda.host_wait.Waiter = .{},
++    waits: usize = 0,
++    pub fn synchronize(w: *CountingWaiter, stream: cuda.Stream) !void {
++        w.waits += 1;
++        try w.inner.synchronize(stream);
++    }
++};
++
+ const Readback = struct {
++    waits: usize,
+     syncs: usize,
+     copies: usize,
+     cand: [8]i32,
+@@ -576,9 +587,12 @@ fn recordReadback(one_sync: bool) !Readback {
+     cuda.download_stage.forget();
+     defer cuda.download_stage.forget();
+     var dr: glm.dflash.Drafter = undefined;
+-    const e = struct { d: *const cuda.Driver, stream: cuda.Stream, group: ?*cuda.tp_group.Group = null }{ .d = &d, .stream = .{ .d = &d, .handle = null } };
++    // The engine's waiter (TF_CUDA_HOST_WFE), counted: each of its waits is one WFE marker when the setting is on.
++    var e = struct { d: *const cuda.Driver, stream: cuda.Stream, group: ?*cuda.tp_group.Group = null, waiter: CountingWaiter = .{} }{ .d = &d, .stream = .{ .d = &d, .handle = null } };
++    defer e.waiter.inner.deinit();
+     var out: Readback = undefined;
+     try glm.dflash_block.downloadResults(&dr, &e, std.mem.sliceAsBytes(&out.cand), @intFromPtr(&Recording.bytes), std.mem.sliceAsBytes(&out.gh), @intFromPtr(&Recording.bytes) + 64, one_sync);
++    out.waits = e.waiter.waits;
+     out.syncs = Recording.syncs;
+     out.copies = Recording.copies;
+     out.operations = Recording.operations;
+@@ -593,6 +607,9 @@ test "glm dflash: one rank-0 result readback sync preserves every host byte" {
+     try t.expectEqualSlices(Operation, &.{ .candidate_wait, .candidate_copy, .hidden_copy }, after.operations[0..after.operation_count]);
+     try t.expectEqual(@as(usize, 2), before.syncs);
+     try t.expectEqual(@as(usize, 1), after.syncs);
++    // every wait goes through the engine's waiter (TF_CUDA_HOST_WFE): one with ONE_SYNC, so one marker per round
++    try t.expectEqual(@as(usize, 2), before.waits);
++    try t.expectEqual(@as(usize, 1), after.waits);
+     try t.expectEqual(@as(usize, 2), before.copies);
+     try t.expectEqual(@as(usize, 2), after.copies);
+     try t.expectEqualSlices(u8, std.mem.sliceAsBytes(&before.cand), std.mem.sliceAsBytes(&after.cand));
+diff --git a/zig/src/families/glm/dflash_block.zig b/zig/src/families/glm/dflash_block.zig
+index 4e5f4423f..b2b730a23 100644
+--- a/zig/src/families/glm/dflash_block.zig
++++ b/zig/src/families/glm/dflash_block.zig
+@@ -67,10 +67,12 @@ pub fn download(dr: *const Drafter, e: anytype, dst: []u8, src: u64) !void {
+ 
+ /// Candidate IDs/scores and hidden projections (TF_GLM_DFLASH2_ONE_SYNC): one wait when opted in, else the
+ /// original two. Both come from the same stream with no later producer, so the second wait guarded nothing.
++/// Each wait is the engine's waiter (TF_CUDA_HOST_WFE; it ends in the stream's synchronize), so one_sync is also
++/// one WFE marker per round.
+ pub fn downloadResults(dr: *const Drafter, e: anytype, cand: []u8, gtk: u64, gh: []u8, g: u64, one_sync: bool) !void {
+-    try e.stream.synchronize();
++    try e.waiter.synchronize(e.stream);
+     try read(dr, e, cand, gtk);
+-    if (!one_sync) try e.stream.synchronize();
++    if (!one_sync) try e.waiter.synchronize(e.stream);
+     try read(dr, e, gh, g);
+ }
+ 
+-- 
+2.43.0
+

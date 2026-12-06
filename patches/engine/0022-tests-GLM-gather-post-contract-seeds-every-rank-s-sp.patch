@@ -1,0 +1,53 @@
+From 807ae714ecd3943cfabb690444f1395169d2d7b1 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sat, 5 Dec 2026 18:35:53 -0400
+Subject: [PATCH 07/10] tests: GLM gather/post contract seeds every rank's
+ special slots and a peer's non-finite values
+
+At world 4 the non-stress fill set only ranks 0 and 1 for the 1+3, -0.0/+0.0
+and BF16-subnormal slots, leaving ranks 2 and 3 random there. Ranks 2+ now
+add 0 / -0.0 / 0 so each slot's sum is the stated one. The non-finite fill
+also seeds -NaN/-inf/+inf on a peer rank's shard (other columns), so a
+non-finite value arriving over the wire is checked, not only rank 0's.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ zig/tests/cuda/contract_glm_gather_post.zig | 21 ++++++++++++++++++---
+ 1 file changed, 18 insertions(+), 3 deletions(-)
+
+diff --git a/zig/tests/cuda/contract_glm_gather_post.zig b/zig/tests/cuda/contract_glm_gather_post.zig
+index f6cee4889..597697452 100644
+--- a/zig/tests/cuda/contract_glm_gather_post.zig
++++ b/zig/tests/cuda/contract_glm_gather_post.zig
+@@ -123,10 +123,25 @@ pub const Case = struct {
+                 self.parts[2] = @bitCast(@as(u32, 0x00010000));
+                 self.parts[n + 2] = 0;
+             }
++            // Ranks 2 and up (TF_GLM_GATHER_POST4's TP4) add nothing to those slots, so each sum stays the one above:
++            // 1 + 3, a -0.0/+0.0 fold and a lone BF16 subnormal, whichever rank folds.
++            for (2..self.world) |k| {
++                self.parts[k * n] = 0;
++                if (n > 7) {
++                    self.parts[k * n + 1] = -0.0;
++                    self.parts[k * n + 2] = 0;
++                }
++            }
++        }
++        if (fill == .nonfinite) {
++            // Rank 0's shard, and a peer's (a rank this one receives from) at other columns, so a non-finite value
++            // arriving over the wire is checked as well as one in rank 0's slot.
++            const peer: usize = if (self.rank == self.world - 1) self.world - 2 else self.world - 1;
++            for ([_]f32{ std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) }, 0..) |v, i| {
++                if (i * 8 < n) self.parts[i * 8] = v;
++                if (i * 8 + 3 < n) self.parts[peer * n + i * 8 + 3] = -v;
++            }
+         }
+-        if (fill == .nonfinite) for ([_]f32{ std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) }, 0..) |v, i| {
+-            if (i * 8 < n) self.parts[i * 8] = v;
+-        };
+         self.dx = try self.rig.input(std.mem.sliceAsBytes(self.x));
+         self.dp = try self.rig.input(std.mem.sliceAsBytes(self.parts));
+         self.dpost = try self.rig.input(std.mem.sliceAsBytes(self.post));
+-- 
+2.43.0
+

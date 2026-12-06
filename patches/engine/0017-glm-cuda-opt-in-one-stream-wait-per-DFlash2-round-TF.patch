@@ -1,0 +1,385 @@
+From 4bca273a66a7311d326bf2c1a7b13cca35abfaf4 Mon Sep 17 00:00:00 2001
+From: "Hestia (for Chris Swenor)" <x@x>
+Date: Sat, 5 Dec 2026 18:05:11 -0400
+Subject: [PATCH 02/10] glm cuda: opt-in one stream wait per DFlash2 round
+ (TF_GLM_DFLASH2_ONE_SYNC; port of upstream #5414)
+
+Default off. With TF_GLM_DFLASH2_ONE_SYNC=1 rank 0 synchronizes the stream once
+before reading a DFlash2 round's results instead of twice: the candidate
+IDs/scores (dr.gtk) and the hidden projections (dr.g) come from the same stream
+with no later producer, so the second wait guarded nothing. Both downloads, their
+order and every host byte are unchanged; the RoCE gather health check still runs
+before each read. The switch is in the ranks' fingerprint (layout 26 on its own branch; 27 in the combined series).
+
+Ported: dflash.zig / dflash_block.zig (downloadResults), Settings + Fingerprint,
+the env row, docs and the upstream host tests of the wait/copy order and the strict
+reader (glm_dflash_host.zig). Upstream's glm_dflash_round_host.zig is not ported.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ docs/environment-names.md                |   1 +
+ docs/environment.md                      |   1 +
+ zig/build/glm_family_host.zig            |   2 +-
+ zig/glm_dflash_host.zig                  | 125 +++++++++++++++++++++++
+ zig/src/families/glm/cuda.zig            |   1 +
+ zig/src/families/glm/cuda_env_test.zig   |   1 +
+ zig/src/families/glm/cuda_ranks.zig      |  14 ++-
+ zig/src/families/glm/cuda_ranks_test.zig |   2 +-
+ zig/src/families/glm/dflash.zig          |   5 +-
+ zig/src/families/glm/dflash_block.zig    |  20 +++-
+ zig/src/platform/environment.zig         |   1 +
+ 11 files changed, 165 insertions(+), 8 deletions(-)
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index f3bf8e1f6..c8dd97458 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -593,6 +593,7 @@ reports the setting's own value, does not count as logging.
+ | `TF_GLM_COPIES` | release, tool, test | other |
+ | `TF_GLM_DENSE_BITS` | release, tool, test | other |
+ | `TF_GLM_DFLASH2_LOG` | release, tool, test | logs-content |
++| `TF_GLM_DFLASH2_ONE_SYNC` | release, tool, test | other |
+ | `TF_GLM_DFLASH2_PROF` | release, tool, test | logs |
+ | `TF_GLM_DRAFT_BETA` | release, tool, test | other |
+ | `TF_GLM_DRAFT_CONFIDENCE` | release, tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index d24cdc2be..de6197314 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -116,6 +116,7 @@ Diagnostics quote and escape the supplied text so it cannot create another termi
+ | `TF_GLM_GATHER_POST4` | Exactly `0` or `1`; default off. With `TF_ROCE=1` at three ranks or more (and `TF_GLM_GATHER_POST` on, its default), a decode window's RoCE gather adds every rank's FP32 partial rank 0 first, as `hc_post` and `residual_add` add the gathered slots, and posts in the gather tail, skipping the gathered copies and the separate post launch; the same bytes. Two ranks fold in the tail either way. Part of the ranks' agreement and the lane-cost identity |
+ | `TF_GLM_MOE_DIRECT` | Exactly `0` or `1`; default off. On, a GLM decode window's EXL3 experts read the top-k kernel's flat picks and leave their slot rows in place, summed with the shared expert's row by one kernel: no row copies and no slot write, the same bytes (#3570) |
+ | `TF_GLM_DFLASH2_LOG` | Whole unsigned 64-bit count of DFlash2 rounds whose drafts are logged; default 0 |
++| `TF_GLM_DFLASH2_ONE_SYNC` | Exactly `0` or `1`; default off, with two waits. `1` makes rank 0 synchronize once before DFlash2 readback, then perform the same two downloads with identical read order and bytes. Part of the ranks' agreement (port of upstream #5414) |
+ | `TF_GLM_DRAFT_CONFIDENCE` | Finite number 0 through 1 where a DFlash2 chain's chance product stops it; default 0.7 on CUDA, 0.5 on Metal |
+ | `TF_GLM_DRAFT_NOISE` | GLM on CUDA, DFlash2: finite weight of at least 0 (no cap) for the target's own keyed draw in a sampled stream's draft pick; default `0`, off. Above 0, a stream that samples at a temperature above 0 picks each draft by the largest `score / T + weight * g`, `g` being the Gumbel draw of the sampler's own uniform at that token's sequence position, so drafts line up with the draws the target will make; greedy streams keep today's pick. Drafts only: replies are unchanged. Read once when the drafter loads, the same on every rank |
+ | `TF_GLM_DRAFT_EDGE` | GLM on CUDA, DFlash2: finite number, the weight of the codebook term in the selector's score; default `1` (today's score). `0` and negative values are legal. Read once at the drafter's load, the same on every rank |
+diff --git a/zig/build/glm_family_host.zig b/zig/build/glm_family_host.zig
+index edc755e9a..321dd30d5 100644
+--- a/zig/build/glm_family_host.zig
++++ b/zig/build/glm_family_host.zig
+@@ -131,7 +131,7 @@ pub fn steps(b: *std.Build, cuda: *std.Build.Module, glm: *std.Build.Module, mod
+     const mm_actual = b.createModule(.{ .root_source_file = b.path("zig/src/families/glm/cuda_mm.zig"), .target = host, .optimize = .debug, .imports = &.{.{ .name = "cuda", .module = mm_record }} });
+     const mm_policy = b.createModule(.{ .root_source_file = b.path("zig/glm_mm_policy_host.zig"), .target = host, .optimize = .debug, .imports = &.{ .{ .name = "cuda", .module = mm_record }, .{ .name = "mm", .module = mm_actual } } });
+     b.step("test-glm-mm-policy-host", "Actual prompt K policy dispatch without GPU work").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mm_policy })).step);
+-    const drafter_host = b.createModule(.{ .root_source_file = b.path("zig/glm_dflash_host.zig"), .target = host, .optimize = .debug, .link_libc = true, .imports = &.{ .{ .name = "glm", .module = glm }, .{ .name = "core", .module = mods.core }, .{ .name = "lanes", .module = mods.lanes } } });
++    const drafter_host = b.createModule(.{ .root_source_file = b.path("zig/glm_dflash_host.zig"), .target = host, .optimize = .debug, .link_libc = true, .imports = &.{ .{ .name = "glm", .module = glm }, .{ .name = "core", .module = mods.core }, .{ .name = "lanes", .module = mods.lanes }, .{ .name = "cuda", .module = cuda } } });
+     b.step("test-glm-dflash-host", "DFlash rank buffers, partial loader ownership and pending records on the CPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = drafter_host, .filters = &.{"glm dflash:"} })).step);
+     const packed_host = b.createModule(.{ .root_source_file = b.path("zig/glm_packed_host.zig"), .target = host, .optimize = .debug, .link_libc = true, .imports = &.{ .{ .name = "glm", .module = glm }, .{ .name = "core", .module = mods.core } } });
+     b.step("test-glm-packed-host", "Packed GLM launch records, cap parsing and native loader on the CPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = packed_host, .filters = &.{"glm packed:"} })).step);
+diff --git a/zig/glm_dflash_host.zig b/zig/glm_dflash_host.zig
+index b2542f395..fe612ad8d 100644
+--- a/zig/glm_dflash_host.zig
++++ b/zig/glm_dflash_host.zig
+@@ -2,6 +2,7 @@
+ const std = @import("std");
+ const glm = @import("glm");
+ const registry = @import("core").contract.registry;
++const cuda = @import("cuda");
+ const t = std.testing;
+ 
+ test "glm dflash: gather and read fit for every supported rank count" {
+@@ -505,3 +506,127 @@ test "glm dflash: the draft's uniform is the sampler's, bit for bit, and its Gum
+ fn topValue() [3]u32 {
+     return .{ 7, 1, 2449117 };
+ }
++
++const Readback = struct {
++    syncs: usize,
++    copies: usize,
++    cand: [8]i32,
++    gh: [4]f32,
++    operations: [4]Operation,
++    operation_count: usize,
++};
++
++const Operation = enum { candidate_wait, candidate_copy, hidden_wait, hidden_copy };
++
++const Recording = struct {
++    var bytes: [256]u8 = undefined;
++    var syncs: usize = 0;
++    var copies: usize = 0;
++    var operations: [4]Operation = undefined;
++    var operation_count: usize = 0;
++    var ready_to_read: bool = false;
++    fn append(op: Operation) bool {
++        if (operation_count == operations.len) return false;
++        operations[operation_count] = op;
++        operation_count += 1;
++        return true;
++    }
++    fn wait(_: cuda.abi.Stream) callconv(.c) cuda.abi.Result {
++        if (!append(if (syncs == 0) .candidate_wait else .hidden_wait)) return 1;
++        syncs += 1;
++        ready_to_read = true;
++        return cuda.abi.success;
++    }
++    fn get(dst: ?*anyopaque, src: u64, n: usize) callconv(.c) cuda.abi.Result {
++        if (!ready_to_read) return 1;
++        if (!append(if (copies == 0) .candidate_copy else .hidden_copy)) return 1;
++        const out: [*]u8 = @ptrCast(dst.?);
++        const in: [*]const u8 = @ptrFromInt(src);
++        @memcpy(out[0..n], in[0..n]);
++        copies += 1;
++        return cuda.abi.success;
++    }
++    fn errorText(_: cuda.abi.Result, out: *?[*:0]const u8) callconv(.c) cuda.abi.Result {
++        out.* = "DFlash2 read before producer wait";
++        return cuda.abi.success;
++    }
++    fn device(out: *cuda.abi.Device) callconv(.c) cuda.abi.Result {
++        out.* = 0;
++        return cuda.abi.success;
++    }
++    fn attribute(out: *c_int, _: cuda.abi.DeviceAttribute, _: cuda.abi.Device) callconv(.c) cuda.abi.Result {
++        out.* = 0; // discrete: the actual wrapper takes its direct device-to-host branch
++        return cuda.abi.success;
++    }
++};
++fn recordReadback(one_sync: bool) !Readback {
++    Recording.syncs = 0;
++    Recording.copies = 0;
++    Recording.operation_count = 0;
++    Recording.ready_to_read = false;
++    for (&Recording.bytes, 0..) |*b, i| b.* = @truncate(i);
++    var d: cuda.Driver = .{ .lib = undefined, .api = undefined };
++    d.api.cuMemcpyDtoH_v2 = Recording.get;
++    d.api.cuGetErrorName = Recording.errorText;
++    d.api.cuGetErrorString = Recording.errorText;
++    d.api.cuStreamSynchronize = Recording.wait;
++    d.api.cuCtxGetDevice = Recording.device;
++    d.api.cuDeviceGetAttribute = Recording.attribute;
++    d.func_name = null;
++    cuda.download_stage.forget();
++    defer cuda.download_stage.forget();
++    var dr: glm.dflash.Drafter = undefined;
++    const e = struct { d: *const cuda.Driver, stream: cuda.Stream, group: ?*cuda.tp_group.Group = null }{ .d = &d, .stream = .{ .d = &d, .handle = null } };
++    var out: Readback = undefined;
++    try glm.dflash_block.downloadResults(&dr, &e, std.mem.sliceAsBytes(&out.cand), @intFromPtr(&Recording.bytes), std.mem.sliceAsBytes(&out.gh), @intFromPtr(&Recording.bytes) + 64, one_sync);
++    out.syncs = Recording.syncs;
++    out.copies = Recording.copies;
++    out.operations = Recording.operations;
++    out.operation_count = Recording.operation_count;
++    return out;
++}
++
++test "glm dflash: one rank-0 result readback sync preserves every host byte" {
++    const before = try recordReadback(false);
++    const after = try recordReadback(true);
++    try t.expectEqualSlices(Operation, &.{ .candidate_wait, .candidate_copy, .hidden_wait, .hidden_copy }, before.operations[0..before.operation_count]);
++    try t.expectEqualSlices(Operation, &.{ .candidate_wait, .candidate_copy, .hidden_copy }, after.operations[0..after.operation_count]);
++    try t.expectEqual(@as(usize, 2), before.syncs);
++    try t.expectEqual(@as(usize, 1), after.syncs);
++    try t.expectEqual(@as(usize, 2), before.copies);
++    try t.expectEqual(@as(usize, 2), after.copies);
++    try t.expectEqualSlices(u8, std.mem.sliceAsBytes(&before.cand), std.mem.sliceAsBytes(&after.cand));
++    try t.expectEqualSlices(u8, std.mem.sliceAsBytes(&before.gh), std.mem.sliceAsBytes(&after.gh));
++    try t.expectEqualSlices(u8, Recording.bytes[0..32], std.mem.sliceAsBytes(&after.cand));
++    try t.expectEqualSlices(u8, Recording.bytes[64..80], std.mem.sliceAsBytes(&after.gh));
++}
++
++test "glm dflash: one-sync is strict 0 or 1 and every rank agrees" {
++    const Reader = struct {
++        var value: ?[]const u8 = null;
++        fn get(name: [:0]const u8) ?[]const u8 {
++            return if (std.mem.eql(u8, name, "TF_GLM_DFLASH2_ONE_SYNC")) value else null;
++        }
++    };
++    var problem: []const u8 = "";
++    for ([_]?[]const u8{ null, "", "0" }) |value| {
++        Reader.value = value;
++        try t.expect(!(try glm.ranks.Settings.read(Reader.get, &problem)).dflash2_one_sync);
++    }
++    Reader.value = "1";
++    const on = try glm.ranks.Settings.read(Reader.get, &problem);
++    try t.expect(on.dflash2_one_sync);
++    Reader.value = "2";
++    try t.expectError(error.BadSetting, glm.ranks.Settings.read(Reader.get, &problem));
++    try t.expectEqualStrings("TF_GLM_DFLASH2_ONE_SYNC: 0 or 1", problem);
++    const different = [_]glm.ranks.Fingerprint{
++        glm.ranks.Fingerprint.of(2, 0, on, 8192, true, @splat(0), @splat(0), @splat(0)),
++        glm.ranks.Fingerprint.of(2, 1, .{}, 8192, true, @splat(0), @splat(0), @splat(0)),
++    };
++    try t.expectEqual(glm.ranks.Mismatch{ .field = .dflash2_one_sync, .rank = 1 }, glm.ranks.mismatch(&different).?);
++    const same = [_]glm.ranks.Fingerprint{
++        glm.ranks.Fingerprint.of(2, 0, on, 8192, true, @splat(0), @splat(0), @splat(0)),
++        glm.ranks.Fingerprint.of(2, 1, on, 8192, true, @splat(0), @splat(0), @splat(0)),
++    };
++    try t.expect(glm.ranks.mismatch(&same) == null);
++}
+diff --git a/zig/src/families/glm/cuda.zig b/zig/src/families/glm/cuda.zig
+index 3f90ac1c0..5c7f7c7a4 100644
+--- a/zig/src/families/glm/cuda.zig
++++ b/zig/src/families/glm/cuda.zig
+@@ -139,6 +139,7 @@ pub const dflash = @import("dflash.zig");
+ pub const dflash_select = @import("dflash_select.zig");
+ pub const dflash_draw = @import("dflash_draw.zig");
+ pub const dflash_candidates = @import("dflash_candidates.zig");
++pub const dflash_block = @import("dflash_block.zig");
+ pub const dflash_load_owner = @import("dflash_load_owner.zig");
+ pub const dflash_load = @import("dflash_load.zig");
+ pub const taps = @import("cuda_taps.zig");
+diff --git a/zig/src/families/glm/cuda_env_test.zig b/zig/src/families/glm/cuda_env_test.zig
+index 0583cc3f4..a5033baba 100644
+--- a/zig/src/families/glm/cuda_env_test.zig
++++ b/zig/src/families/glm/cuda_env_test.zig
+@@ -24,6 +24,7 @@ const switches = [_]Name{
+     .{ .name = "TF_GLM_GATHER_POST4" },
+     .{ .name = "TF_GLM_SHARED_EXPERT", .default = true },
+     .{ .name = "TF_GLM_MOE_DIRECT" },
++    .{ .name = "TF_GLM_DFLASH2_ONE_SYNC" },
+     .{ .name = "TF_GLM_WIDE_EXPERT_TILE" },
+ };
+ const counts = [_][:0]const u8{"TF_GLM_DFLASH2_LOG"};
+diff --git a/zig/src/families/glm/cuda_ranks.zig b/zig/src/families/glm/cuda_ranks.zig
+index ce005a711..b1ff206be 100644
+--- a/zig/src/families/glm/cuda_ranks.zig
++++ b/zig/src/families/glm/cuda_ranks.zig
+@@ -37,6 +37,7 @@ pub const Settings = struct {
+     kv_live_half: bool = false, // TF_GLM_KV_LIVE_HALF=1: a keep carries the live KDA half alone (cuda_snapshot_layout.zig)
+     graphs: bool = false, // TF_GLM_GRAPHS: 1 (verify windows as CUDA graphs, cuda_window_graph) or 0
+     draft_split: bool = false, // TF_GLM_DRAFT_SPLIT=1: three ranks or more split the drafter MLP without TF_ROCE=1
++    dflash2_one_sync: bool = false, // TF_GLM_DFLASH2_ONE_SYNC=1: one wait, then the same two downloads
+ 
+     /// Whether three ranks or more split the DFlash2 drafter's MLP (dflash.mlpSplit's `wide`); two ranks always do.
+     pub fn draftWide(s: Settings) bool {
+@@ -202,6 +203,12 @@ pub const Settings = struct {
+                 return error.BadSetting;
+             }
+         }
++        if (get("TF_GLM_DFLASH2_ONE_SYNC")) |v| {
++            if (std.mem.eql(u8, v, "1")) s.dflash2_one_sync = true else if (!std.mem.eql(u8, v, "0")) {
++                problem.* = "TF_GLM_DFLASH2_ONE_SYNC: 0 or 1";
++                return error.BadSetting;
++            }
++        }
+         if (get("TF_GLM_KV_LIVE_HALF")) |v| {
+             if (std.mem.eql(u8, v, "1")) s.kv_live_half = true else if (!std.mem.eql(u8, v, "0")) {
+                 problem.* = "TF_GLM_KV_LIVE_HALF: 0 or 1";
+@@ -248,7 +255,7 @@ pub fn toolPieces(s: *Settings, comptime get: *const fn ([:0]const u8) ?[]const
+ 
+ /// What every rank must agree on, as bytes the communicator carries.
+ pub const Fingerprint = extern struct {
+-    layout: u32 = 25, // this struct's version (24, plus gather_post4)
++    layout: u32 = 26, // this struct's version (25, plus dflash2_one_sync)
+     world: u32,
+     rank: u32,
+     kv8: u32 = 0,
+@@ -272,6 +279,7 @@ pub const Fingerprint = extern struct {
+     roce_multi: u32 = 0, // TF_GLM_ROCE_MULTI: every rank opens the borrowed wire or none does (a lone rank would wait on it)
+     roce_wide: u32 = 0, // TF_ROCE=1: three ranks or more split the drafter MLP and gather by RoCE, or none does
+     draft_split: u32 = 0, // TF_GLM_DRAFT_SPLIT=1: three ranks or more split the drafter MLP, or none does
++    dflash2_one_sync: u32 = 0, // TF_GLM_DFLASH2_ONE_SYNC: every rank synchronizes DFlash2 readback alike
+     kv_host: u32 = 0, // TF_GLM_KV_HOST(_SHARED): every rank sizes the pool alike and maps the shared file, or none does
+     solo: u32 = 0, // TF_GLM_CHUNK_SOLO: rank 0's solo passes need the wider prompt buffers on every rank
+     keep_seqs: u32 = 0, // TF_GLM_KEEP_SEQS: every rank keeps a released slot's sequence alike
+@@ -314,6 +322,7 @@ pub const Fingerprint = extern struct {
+         roce_multi,
+         roce_wide,
+         draft_split,
++        dflash2_one_sync,
+         kv_host,
+         solo,
+         l2pf,
+@@ -359,6 +368,7 @@ pub const Fingerprint = extern struct {
+             .roce_multi = @intFromBool(s.roce_multi),
+             .roce_wide = @intFromBool(s.roce_wide and world >= 3), // two ranks ask by default, so a lone TF_ROCE=1 there is no difference
+             .draft_split = @intFromBool(s.draft_split and world >= 3), // two ranks split whatever it says
++            .dflash2_one_sync = @intFromBool(s.dflash2_one_sync),
+             .kv_host = s.kv_host,
+             .kv_host_gib = s.kv_host_gib,
+             .solo = @intFromBool(s.solo),
+@@ -409,6 +419,7 @@ pub fn mismatch(all: []const Fingerprint) ?Mismatch {
+             "roce_multi",
+             "roce_wide",
+             "draft_split",
++            "dflash2_one_sync",
+             "kv_host",
+             "solo",
+             "keep_seqs",
+@@ -540,6 +551,7 @@ fn explain(f: Fingerprint.Field) []const u8 {
+         .roce_multi => "TF_GLM_ROCE_MULTI",
+         .roce_wide => "TF_ROCE=1 at three ranks or more (the RoCE gather and the drafter split)",
+         .draft_split => "TF_GLM_DRAFT_SPLIT=1 at three ranks or more (the drafter split)",
++        .dflash2_one_sync => "TF_GLM_DFLASH2_ONE_SYNC",
+         .kv_host => "TF_GLM_KV_HOST or TF_GLM_KV_HOST_SHARED",
+         .kv_host_gib => "TF_GLM_KV_HOST_GIB",
+         .solo => "TF_GLM_CHUNK_SOLO",
+diff --git a/zig/src/families/glm/cuda_ranks_test.zig b/zig/src/families/glm/cuda_ranks_test.zig
+index eb772d183..271a64bfe 100644
+--- a/zig/src/families/glm/cuda_ranks_test.zig
++++ b/zig/src/families/glm/cuda_ranks_test.zig
+@@ -199,7 +199,7 @@ test "every media limit is part of the ranks' agreement" {
+ test "every scheduling and identity field that differs stops the ranks" {
+     const zero = Fingerprint.of(2, 0, .{}, 8192, true, @splat(0), @splat(0), hashBytes("/same"));
+     const one = Fingerprint.of(2, 1, .{}, 8192, true, @splat(0), @splat(0), hashBytes("/same"));
+-    inline for (.{ "layout", "world", "rank", "pages", "split", "kda_wide", "kda_pad", "kv_live_half", "pieces", "solo", "keep_seqs", "pair", "layers", "mtp", "vision", "video_tokens", "max_images", "max_videos", "max_frames", "roce_multi", "roce_wide", "draft_split", "gather_post4", "kv_host", "capacity", "heat_high", "heat_low", "kv_host_gib" }) |name| {
++    inline for (.{ "layout", "world", "rank", "pages", "split", "kda_wide", "kda_pad", "kv_live_half", "pieces", "solo", "keep_seqs", "pair", "layers", "mtp", "vision", "video_tokens", "max_images", "max_videos", "max_frames", "roce_multi", "roce_wide", "draft_split", "dflash2_one_sync", "gather_post4", "kv_host", "capacity", "heat_high", "heat_low", "kv_host_gib" }) |name| {
+         var all = [_]Fingerprint{ zero, one };
+         @field(all[1], name) += 1;
+         try std.testing.expectEqual(@field(Fingerprint.Field, name), mismatch(&all).?.field);
+diff --git a/zig/src/families/glm/dflash.zig b/zig/src/families/glm/dflash.zig
+index fa6c0731d..c567ca384 100644
+--- a/zig/src/families/glm/dflash.zig
++++ b/zig/src/families/glm/dflash.zig
+@@ -306,8 +306,9 @@ pub const Drafter = struct {
+         try block.pass(dr, e, S, rank0);
+         tm = try dr.mark(e, .{ tm, 2 });
+         if (rank0) {
+-            try block.download(dr, e, std.mem.sliceAsBytes(dr.cand[0..@import("dflash_candidates.zig").Layout.init(dr.world, M, CW).read]), dr.gtk);
+-            try block.download(dr, e, std.mem.sliceAsBytes(dr.gh[0 .. M * RANK]), dr.g);
++            const candidates = std.mem.sliceAsBytes(dr.cand[0..@import("dflash_candidates.zig").Layout.init(dr.world, M, CW).read]);
++            const hidden = std.mem.sliceAsBytes(dr.gh[0 .. M * RANK]);
++            try block.downloadResults(dr, e, candidates, dr.gtk, hidden, dr.g, e.settings.dflash2_one_sync);
+             for (active, 0..) |q, i| select.select(dr, i, M, q);
+             if (dr.log > dr.calls) for (active) |q| std.log.info("dflash2 round {d}: slot {d} pos {d} kept {d} anchor {d} drafts {any}", .{ dr.calls, q.slot, q.pos, q.n, q.anchor, q.out.?[0 .. BLOCK - 1] });
+             if (dr.calls % 256 == 255) std.log.info("dflash2: {d} rounds, {d} contexts restarted", .{ dr.calls + 1, dr.lost });
+diff --git a/zig/src/families/glm/dflash_block.zig b/zig/src/families/glm/dflash_block.zig
+index 912dab012..38f028419 100644
+--- a/zig/src/families/glm/dflash_block.zig
++++ b/zig/src/families/glm/dflash_block.zig
+@@ -52,12 +52,26 @@ pub fn upload(dr: *const Drafter, e: anytype, dst: u64, bytes: []const u8) !void
+     try e.d.check(e.d.api.cuMemcpyHtoDAsync_v2(dst, bytes.ptr, bytes.len, e.stream.handle), "cuMemcpyHtoDAsync");
+ }
+ 
++/// Gather health and host bytes, with the caller's wait already done.
++fn read(dr: *const Drafter, e: anytype, dst: []u8, src: u64) !void {
++    _ = dr;
++    if (e.group) |g| try g.check();
++    try cuda.memory.download(e.d, src, dst);
++}
++
+ /// After the pass: the stream idle, a failed RoCE gather's error raised, `src` read into `dst`.
+ pub fn download(dr: *const Drafter, e: anytype, dst: []u8, src: u64) !void {
+-    _ = dr;
+     try e.stream.synchronize();
+-    if (e.group) |g| try g.check();
+-    try cuda.memory.download(e.d, src, std.mem.sliceAsBytes(dst)[0..dst.len]);
++    try read(dr, e, dst, src);
++}
++
++/// Candidate IDs/scores and hidden projections (TF_GLM_DFLASH2_ONE_SYNC): one wait when opted in, else the
++/// original two. Both come from the same stream with no later producer, so the second wait guarded nothing.
++pub fn downloadResults(dr: *const Drafter, e: anytype, cand: []u8, gtk: u64, gh: []u8, g: u64, one_sync: bool) !void {
++    try e.stream.synchronize();
++    try read(dr, e, cand, gtk);
++    if (!one_sync) try e.stream.synchronize();
++    try read(dr, e, gh, g);
+ }
+ 
+ /// Every rank's `bytes` at buf + rank * bytes into every rank's buf, rank order (the engine's gathers' route).
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 82a4bc165..128fa23c9 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -263,6 +263,7 @@ const stock_rules = [_]Rule{
+     .{ .name = "TF_GLM_GATHER_POST4", .scope = .glm, .kind = .flag, .forms = "0 or 1 (default 0; 1 also folds and posts in the RoCE gather tail at three ranks or more)" },
+     .{ .name = "TF_GLM_SHARED_EXPERT", .scope = .glm, .kind = .flag, .forms = "0 or 1 (default 1)" },
+     .{ .name = "TF_GLM_MOE_DIRECT", .scope = .glm, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_GLM_DFLASH2_ONE_SYNC", .scope = .glm, .kind = .flag, .forms = "0 or 1 (default 0; one synchronization before the same two DFlash2 readback downloads)" },
+     .{ .name = "TF_GLM_DFLASH2_LOG", .scope = .glm, .kind = .u64, .forms = "a whole unsigned 64-bit round count (0 logs no drafts)" },
+     .{ .name = "TF_GLM_DRAFT_CONFIDENCE", .scope = .glm, .kind = .real, .max = 1, .forms = "a finite chain-chance cut from 0 to 1 (default 0.7 on CUDA, 0.5 on Metal)" },
+     .{ .name = "TF_GLM_DRAFT_NOISE", .scope = .glm, .kind = .real, .forms = "a finite weight of at least 0 for the target's keyed draw in a sampled stream's DFlash2 pick (default 0, off)" },
+-- 
+2.43.0
+

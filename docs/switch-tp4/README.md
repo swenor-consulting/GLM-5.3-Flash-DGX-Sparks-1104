@@ -16,6 +16,14 @@ four GB10 machines (two ASUS GX10, two Acer GN100), each with one 200G link to a
     - 0013: 4,096-row prompt chunks.
     - 0014: no target-MTP prompt pass beside DFlash2 (upstream #4695).
     - 0015: prompt pairing beside DFlash2 (a port of chai-md's recipe PR).
+  - Four-rank decode patches (0016-0025), all opt-in and token-exact (32 of 32 greedy and seeded-sampled hashes
+    identical at 1 and 8 streams):
+    - 0016 `TF_GLM_GATHER_POST4=1`: fused RoCE gather post.
+    - 0017 `TF_GLM_DFLASH2_ONE_SYNC=1`: one stream wait per DFlash2 round.
+    - 0018 `TF_CUDA_HOST_WFE=1`: host waits park in aarch64 `WFET` instead of spinning, so the CPU runs cooler.
+    - 0019 and 0024 `TF_GLM_SAMPLE_TOPK_GATHER=1`: top_k sampling gathers only the top-k rows.
+    - 0020 fingerprint layout 27; 0021 DFlash2 result downloads wait through the engine's waiter (pairs with 0017
+      and 0018); 0022, 0023 and 0025 tests and docs.
 - **Launchers:**
   - Ranks share a secret. TensorFold 1.3.8 and later refuse multi-host ranks without one.
   - `ROCE_MESH=on` passes `TF_ROCE=1` on a switch, which turns on the engine's one-shot RDMA all-gather at four ranks.
@@ -27,9 +35,12 @@ four GB10 machines (two ASUS GX10, two Acer GN100), each with one 200G link to a
 
 ```sh
 ROCE_MESH=on
-export TF_GLM_DRAFT_SPLIT=1
 PREFILL_REDUCE=ring
+export TF_CUDA_HOST_WFE=1
+export TF_GLM_DFLASH2_ONE_SYNC=1
 ```
+
+`TF_GLM_DRAFT_SPLIT` is not needed: `TF_ROCE=1` already splits the drafter.
 
 On every Spark, `~/.cache/aevonix-glm53/zig-home/home/.nccl.conf` contains `NCCL_ALGO=Ring` and
 `NCCL_IB_MERGE_NICS=0`. This file is the ranks' `$HOME`; `NCCL_ALGO` is a launcher-managed name, so exporting it has
@@ -37,14 +48,16 @@ no effect.
 
 ## Results (published EXL3 weights; sparkDash decode protocol, `sparkdash_decode.py`; cold prefill, `prefill.py`)
 
-| | This branch, switch | README, switchless ring (old engine) |
-|---|---|---|
-| 1 stream | 68-78 tok/s (sampling spread; median ~73) | 77.2 |
-| 2 streams | 96-101 | 98.0 |
-| 4 streams | 126-130 | 134.3 |
-| 8 streams | 153-158 | 172.7 |
-| Prefill, ~16K tokens | **1,893** | 1,794 |
-| Prefill, ~64K tokens | **2,038** | 1,919 |
+Medians of 4 runs at 1 stream and 3 at 4 and 8; the spread between runs is the range in brackets.
+
+| | This branch, switch, 2,400 MHz cap | Same, no clock cap | README, switchless ring (old engine) |
+|---|---|---|---|
+| 1 stream | 75.2-75.8 (67-78) | 72.1-73.3 (67-75) | 77.2 |
+| 2 streams | 96-101 | | 98.0 |
+| 4 streams | 129.0-130.9 (126-133) | 131.5-131.8 (124-134) | 134.3 |
+| 8 streams | 164.8-167.7 (162-171) | 165.5-169.3 (162-171) | 172.7 |
+| Prefill, ~16K tokens | **1,976** | **2,002** | 1,794 |
+| Prefill, ~64K tokens | **2,134** | **2,148** | 1,919 |
 
 - **Correctness:** a 32K-token prompt with a planted fact is answered correctly with thinking off and on, and on a
   prompt-cache hit. Token hashes are byte-identical with `TF_GLM_PROMPT_PAIR` on and off, and across `ring` and
@@ -58,7 +71,10 @@ no effect.
   - `TF_GLM_MOE_DIRECT`
   - `TF_GLM_DRAFT_CONFIDENCE=0.4`
   - `TF_ROCE_MAX_KB=256`
-  - Lifting the GB10 clock cap
+  - Lifting the GB10 clock cap past 2,400 MHz. Decode waits on the network, not the GPU; with no cap the hottest
+    ACPI zone passed 86 C within about 4 minutes of benchmark load. `TF_CUDA_HOST_WFE=1` lowers the sustained
+    plateau at 2,400 MHz from 88 C (rising) to 82-83 C.
+  - Individually, patches 0016, 0019 and `TF_ROCE_STAGGER=1` are within run-to-run noise.
   - `split` beat `ring` at 16K (2,013) but lost at 64K (1,586).
 
 ## Credits
@@ -68,3 +84,10 @@ no effect.
 - Prefill patches: chai-md (recipe PRs #80-#86) and MaverickKB (TensorFold #4701, #4695).
 
 All of it is Apache-2.0; see LICENSE and NOTICE.md.
+
+## Thermal guard (optional)
+
+`thermal/gb10-thermal-guard` with `thermal/gb10-thermal-guard.service` keeps a Spark at `CAP_HIGH` (2,400 MHz) while
+it is cool, drops it to `CAP_SAFE` (2,000 MHz) as soon as the hottest ACPI zone passes 86 C, and raises it again
+after 5 minutes below 76 C. Settings go in `/etc/default/gb10-clock`. GB10s that run hot under sustained load can
+hard-power-off; set limits for your own cooling.

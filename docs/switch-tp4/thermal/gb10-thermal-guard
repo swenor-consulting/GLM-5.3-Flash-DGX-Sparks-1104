@@ -1,0 +1,19 @@
+#!/bin/bash
+# gb10-thermal-guard: keep the GPU clock cap at CAP_HIGH (from /etc/default/gb10-clock) while the hottest ACPI thermal
+# zone stays cool; drop to CAP_SAFE at once above HOT, and go back up only after COOL_SECS below COOL. Logs to the journal.
+# Context (2026-12-05): with TF_CUDA_HOST_WFE=1 the hottest zone plateaued at 82-83 C under 25 min of 8-stream load at
+# 2400 MHz; without it, 88 C in 9.5 min. A GB10 hard-powered-off at 92-93 C under sustained load at 2200 MHz.
+. /etc/default/gb10-clock 2>/dev/null
+CAP_HIGH=${CAP_HIGH:-2400}; CAP_SAFE=${CAP_SAFE:-2000}; HOT=${HOT:-86000}; COOL=${COOL:-76000}; COOL_SECS=${COOL_SECS:-300}
+cur=""; cool_since=0
+set_cap() { nvidia-smi -lgc 300,$1 >/dev/null 2>&1 && { cur=$1; echo "cap $1 MHz (hottest zone $(( t / 1000 )) C)"; }; }
+while true; do
+  t=$(cat /sys/class/thermal/thermal_zone*/temp 2>/dev/null | sort -n | tail -1); now=$(date +%s)
+  if [ -z "$cur" ]; then if [ "$t" -gt "$COOL" ]; then set_cap $CAP_SAFE; else set_cap $CAP_HIGH; fi
+  elif [ "$t" -gt "$HOT" ] && [ "$cur" != "$CAP_SAFE" ]; then echo "HOT: hottest zone $(( t / 1000 )) C > $(( HOT / 1000 )) C"; set_cap $CAP_SAFE; cool_since=0
+  elif [ "$cur" = "$CAP_SAFE" ] && [ "$CAP_HIGH" != "$CAP_SAFE" ]; then
+    if [ "$t" -lt "$COOL" ]; then [ $cool_since = 0 ] && cool_since=$now; [ $(( now - cool_since )) -ge $COOL_SECS ] && set_cap $CAP_HIGH
+    else cool_since=0; fi
+  fi
+  sleep 5
+done

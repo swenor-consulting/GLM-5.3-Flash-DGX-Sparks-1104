@@ -1,0 +1,330 @@
+From c8a2cd7a2e0bd05826b8b8dc9e74c9dd0ca9a647 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sat, 5 Dec 2026 18:35:53 -0400
+Subject: [PATCH 09/10] glm cuda: top-k gather hardening: real-pair count,
+ pick() bounds guard, WFE wait, stale rows, tests
+
+- sample_span_top.cuh span_draw counts the real pairs (id != 0xFFFFFFFF) with
+  __syncthreads_count and passes that as pick()'s n_cand, so a padding pair
+  (key 0 / -NaN marker) can never be drawn. Unchanged for every row today
+  (each rank sends top_k real pairs, pick() reads min(n, top_k)).
+- sample.cu pick(): when no lane raced (keep == 0, e.g. a NaN max with
+  min_p > 0, or every kept score NaN) bj stayed 0xFFFFFFFF and s.ci[bj] read
+  out of bounds. It now takes index 0, the sorted head: deterministic and
+  identical on every rank. Finite rows always keep their head with a finite
+  score, so their tokens are unchanged. The host model already did this.
+- drawTop's wait goes through the sampler's TF_CUDA_HOST_WFE waiter like
+  drawRows/drawFull.
+- rowsRead refuses (error.RowsNotGathered) after a draw that took the top-k
+  gather, since `full` then holds an older draw's rows.
+- Host tests: drawTop's fallback predicates (.local, mixed top_k in a shared
+  round, mine.len != 1, world/rows/out bounds, switch off), +-0/+-inf order
+  across ranks, uneven 64/128-aligned spans at three ranks (GLM's 154880
+  vocab) with boundary ties, padding never reaching pick and the NaN-row
+  fallback.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ zig/kernels/cuda/sample.cu               |   5 +
+ zig/kernels/cuda/sample_span_top.cuh     |   8 +-
+ zig/src/families/glm/cuda_sample_top.zig | 124 ++++++++++++++++++++++-
+ zig/src/families/glm/cuda_sampler.zig    |  55 +++++++++-
+ 4 files changed, 184 insertions(+), 8 deletions(-)
+
+diff --git a/zig/kernels/cuda/sample.cu b/zig/kernels/cuda/sample.cu
+index aaaaefd9e..a73d714d2 100644
+--- a/zig/kernels/cuda/sample.cu
++++ b/zig/kernels/cuda/sample.cu
+@@ -377,6 +377,11 @@ __device__ void pick(const Rule& rl, float m, float z, unsigned n_cand, unsigned
+                 bj = s.ush[g];
+             }
+         }
++        // No lane raced (keep == 0, or every kept score NaN): reachable only from a non-finite row, e.g. a NaN max
++        // with min_p > 0 leaves keep = 0 (NaN >= floor is false). A finite row always keeps its head (val(ck[0]) == m
++        // >= m + min_log) with a non-NaN score, so it never gets here and its result is unchanged. Rather than read
++        // s.ci[0xFFFFFFFF], take the sorted head: deterministic and identical on every rank (they sort the same keys).
++        if (bj >= C) bj = 0u;
+         *TOK = MAP ? static_cast<unsigned>(IDS[s.ci[bj]]) : s.ci[bj];
+         if (PROB) *PROB = expf(val(s.ck[bj]) - m) / norm;
+     }
+diff --git a/zig/kernels/cuda/sample_span_top.cuh b/zig/kernels/cuda/sample_span_top.cuh
+index 947291025..301cb2e03 100644
+--- a/zig/kernels/cuda/sample_span_top.cuh
++++ b/zig/kernels/cuda/sample_span_top.cuh
+@@ -50,7 +50,9 @@ __device__ __forceinline__ void span_draw(const Rule* rule, const int* meta, con
+     s.ci[t] = c.y;
+     unsigned sort_n = 32u;
+     while (sort_n < n) sort_n <<= 1;
+-    __syncthreads();
++    // The real pairs (padding is (0, 0xFFFFFFFF): key 0 with the largest id sorts after every real pair, -NaN or not),
++    // counted as the barrier before the sort: pick() reads only these, so a padding pair can never be drawn.
++    const unsigned real = __syncthreads_count(t < n && c.y != 0xFFFFFFFFu);
+     for (unsigned k = 2; k <= sort_n; k <<= 1) {  // rows_finish's bitonic sort: key desc, id asc
+         for (unsigned j = k >> 1; j > 0; j >>= 1) {
+             const unsigned p = t ^ j;
+@@ -67,8 +69,8 @@ __device__ __forceinline__ void span_draw(const Rule* rule, const int* meta, con
+             __syncthreads();
+         }
+     }
+-    // the max is the first key; pick() reads the first top_k (each rank sent top_k real pairs, so all are real)
+-    pick<false>(rl, val(s.ck[0]), 0.0f, n, position, nullptr, TOK + row, nullptr, s);
++    // the max is the first key; pick() reads at most the first top_k of the `real` sorted pairs
++    pick<false>(rl, val(s.ck[0]), 0.0f, real, position, nullptr, TOK + row, nullptr, s);
+ }
+ }  // namespace tf_sample
+ 
+diff --git a/zig/src/families/glm/cuda_sample_top.zig b/zig/src/families/glm/cuda_sample_top.zig
+index 33b22f5a5..45da4e11c 100644
+--- a/zig/src/families/glm/cuda_sample_top.zig
++++ b/zig/src/families/glm/cuda_sample_top.zig
+@@ -144,12 +144,18 @@ pub fn spanTop(gpa: std.mem.Allocator, row: []const f32, inv_t: f32, id0: u32, k
+     @memset(out[n..], empty);
+ }
+ 
+-/// tf_span_draw's candidates for `row`: the gathered pairs of every rank, sorted (key desc, id asc).
++/// tf_span_draw's candidates for `row`: the gathered pairs of every rank, sorted (key desc, id asc), without the
++/// empty pairs (the kernel counts the real ones and passes only those to pick(), so padding is never drawn).
+ pub fn merged(gathered: []const Pair, world: usize, rows: usize, row: usize, out: []Pair) []Pair {
+     const n = @min(world * k_max, block_candidates);
+-    for (0..n) |i| out[i] = gathered[slot(i / k_max, rows, row, i % k_max)];
++    var real: usize = 0;
++    for (0..n) |i| {
++        out[i] = gathered[slot(i / k_max, rows, row, i % k_max)];
++        real += @intFromBool(out[i].id != empty.id);
++    }
+     std.mem.sort(Pair, out[0..n], {}, before);
+-    return out[0..n];
++    for (out[0..real]) |p| std.debug.assert(p.id != empty.id); // the empties sort last
++    return out[0..real];
+ }
+ 
+ /// sample.cu's pick() for a top_k rule over sorted candidates whose first is the row's max.
+@@ -176,6 +182,7 @@ pub fn pick(cands: []const Pair, r: Rule, position: u32) u32 {
+         while (j < keep and val(cands[j].key) >= floor) j += 1;
+         keep = j;
+     }
++    // best stays 0 when nothing races (keep 0, or every score NaN: a non-finite row): sample.cu pick()'s guard
+     var best: usize = 0;
+     var best_score = -std.math.inf(f32);
+     for (cands[0..keep], 0..) |c, at| {
+@@ -322,3 +329,114 @@ test "GLM sample top-k gather: which rows and worlds take it" {
+     try t.expectEqual(@as(usize, 28 * 64 * 8), rankBytes(28));
+     try t.expectEqual(@as(usize, (2 * 5 + 3) * 64 + 7), slot(2, 5, 3, 7));
+ }
++
++/// Spans as GLM cuts the vocabulary at `unit` (cuda_shard head_unit: 64, or 128 for EXL3/TFQ): whole units, the
++/// first ranks one unit wider.
++fn unitSpans(vocab: usize, world: usize, unit: usize, out: [][2]usize) [][2]usize {
++    const units = vocab / unit;
++    var lo: usize = 0;
++    for (out[0..world], 0..) |*s, q| {
++        var w = (units / world + @intFromBool(q < units % world)) * unit;
++        if (q == world - 1) w = vocab - lo;
++        s.* = .{ lo, lo + w };
++        lo += w;
++    }
++    return out[0..world];
++}
++
++test "GLM sample top-k gather: uneven 64- and 128-aligned spans at three ranks match the whole row" {
++    const vocab = 154880; // GLM's whole vocabulary: 807/807/806 64-blocks, 404/403/403 128-blocks
++    var buf: [3][2]usize = undefined;
++    try t.expectEqualSlices([2]usize, &.{ .{ 0, 51648 }, .{ 51648, 103296 }, .{ 103296, 154880 } }, unitSpans(vocab, 3, 64, &buf));
++    try t.expectEqualSlices([2]usize, &.{ .{ 0, 51712 }, .{ 51712, 103296 }, .{ 103296, 154880 } }, unitSpans(vocab, 3, 128, &buf));
++    const row = try t.allocator.alloc(f32, vocab);
++    defer t.allocator.free(row);
++    const whole = try t.allocator.alloc(Pair, vocab);
++    defer t.allocator.free(whole);
++    var gathered: [3 * k_max]Pair = undefined;
++    var cands: [block_candidates]Pair = undefined;
++    var prng = std.Random.DefaultPrng.init(0x3a11);
++    const rand = prng.random();
++    for ([_]usize{ 64, 128 }) |unit| for ([_]u32{ 1, 7, 64 }) |k| for ([_]u32{ 6, 3000 }) |levels| {
++        fillRow(rand, row, levels);
++        const sp = unitSpans(vocab, 3, unit, &buf);
++        // exact ties straddling both rank boundaries at the row's max: the lower global id must come first
++        var top: f32 = row[0];
++        for (row) |v| top = @max(top, v);
++        top = bf16Of(top + 64.0);
++        for (sp[1..]) |s| {
++            row[s[0] - 1] = top;
++            row[s[0]] = top;
++        }
++        const s: lanes.sampling.Sampling = .{ .seed = rand.int(u64) >> 1, .temperature = 0.8, .top_k = k, .top_p = 0.9 };
++        const r = cuda.sample.rule(s);
++        try gatherRows(&.{row}, r.inv_t, k, sp, &gathered);
++        const got = merged(&gathered, 3, 1, 0, &cands);
++        try t.expectEqual(@as(usize, 3 * k), got.len); // every rank's k real pairs, no padding
++        for (whole, row, 0..) |*p, v, i| p.* = .{ .key = key(v * r.inv_t), .id = @intCast(i) };
++        std.mem.sort(Pair, whole, {}, before);
++        try t.expectEqualSlices(Pair, whole[0..k], got[0..k]);
++        if (k >= 2) try t.expectEqual(@as(u32, @intCast(sp[1][0] - 1)), got[0].id);
++        try t.expectEqual(try lanes.gpu_rule.sample(t.allocator, row, s, 77, null), pick(got, r, 77));
++    };
++}
++
++test "GLM sample top-k gather: signed zeros and infinities keep the draw's order across ranks" {
++    // the order key: +inf > finite > +0 > -0 > -inf, ties to the lower id, so -0 never ties +0
++    try t.expect(key(std.math.inf(f32)) > key(1.0) and key(1.0) > key(0.0) and key(0.0) > key(-0.0));
++    try t.expect(key(-0.0) > key(-1.0) and key(-1.0) > key(-std.math.inf(f32)));
++    var row: [256]f32 = @splat(-std.math.inf(f32));
++    var buf: [4][2]usize = undefined;
++    var gathered: [4 * k_max]Pair = undefined;
++    var cands: [block_candidates]Pair = undefined;
++    const sp = spans(row.len, 4, &buf);
++    // -0 on rank 0, +0 on rank 3, -0 and +0 again in the middle ranks; the rest -inf
++    row[1] = -0.0;
++    row[250] = 0.0;
++    row[70] = -0.0;
++    row[130] = 0.0;
++    for ([_]u32{ 1, 4, 6 }) |k| {
++        try gatherRows(&.{&row}, 1.0, k, sp, &gathered);
++        const got = merged(&gathered, 4, 1, 0, &cands);
++        const want = [_]u32{ 130, 250, 1, 70, 0, 2 }; // +0 by id, -0 by id, then -inf from id 0
++        for (got[0..k], want[0..k]) |p, id| try t.expectEqual(id, p.id);
++        const s: lanes.sampling.Sampling = .{ .seed = 9, .temperature = 1.0, .top_k = k };
++        const r = cuda.sample.rule(s);
++        // -inf candidates never win; the draw is one of the zeros, as over the whole row
++        try t.expectEqual(try lanes.gpu_rule.sample(t.allocator, &row, s, 5, null), pick(got, r, 5));
++    }
++    // a +inf logit leads, from any rank, ahead of a finite max on rank 0
++    row[0] = 3.0;
++    row[200] = std.math.inf(f32);
++    try gatherRows(&.{&row}, 1.0, 2, sp, &gathered);
++    const got = merged(&gathered, 4, 1, 0, &cands);
++    try t.expectEqual(@as(u32, 200), got[0].id);
++    try t.expectEqual(@as(u32, 0), got[1].id);
++    try t.expectEqual(@as(usize, 8), got.len);
++}
++
++test "GLM sample top-k gather: padding never reaches pick, and a non-finite row falls back to the head" {
++    // a rank whose span is shorter than top_k pads its slots: merged() hands pick() the real pairs only
++    var row: [100]f32 = undefined;
++    for (&row, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 13)) * 0.25;
++    const sp = [_][2]usize{ .{ 0, 90 }, .{ 90, 100 } };
++    var gathered: [2 * k_max]Pair = undefined;
++    var cands: [block_candidates]Pair = undefined;
++    try gatherRows(&.{&row}, 1.0, 64, &sp, &gathered);
++    const got = merged(&gathered, 2, 1, 0, &cands);
++    try t.expectEqual(@as(usize, 64 + 10), got.len);
++    for (got) |p| try t.expect(p.id != empty.id);
++    const r = cuda.sample.rule(lanes.sampling.Sampling{ .seed = 3, .temperature = 1.0, .top_k = 64 });
++    for (0..50) |pos| try t.expect(pick(got, r, @intCast(pos)) < row.len);
++    // a NaN max with min_p > 0 keeps nothing (NaN >= floor is false): the guard takes the sorted head, not a stray index
++    var nan_row: [128]f32 = @splat(1.0);
++    nan_row[40] = std.math.nan(f32);
++    const sp2 = [_][2]usize{ .{ 0, 64 }, .{ 64, 128 } };
++    var g2: [2 * k_max]Pair = undefined;
++    try gatherRows(&.{&nan_row}, 1.0, 8, &sp2, &g2);
++    const c2 = merged(&g2, 2, 1, 0, &cands);
++    try t.expectEqual(@as(u32, 40), c2[0].id); // +NaN's key leads the order
++    const rn = cuda.sample.rule(lanes.sampling.Sampling{ .seed = 3, .temperature = 1.0, .top_k = 8, .min_p = 0.1 });
++    try t.expect(rn.min_log > -std.math.inf(f32));
++    try t.expectEqual(@as(u32, 40), pick(c2, rn, 1));
++}
+diff --git a/zig/src/families/glm/cuda_sampler.zig b/zig/src/families/glm/cuda_sampler.zig
+index 3e992f9df..6a283f6b0 100644
+--- a/zig/src/families/glm/cuda_sampler.zig
++++ b/zig/src/families/glm/cuda_sampler.zig
+@@ -78,6 +78,8 @@ pub const Sampler = struct {
+     top: ?sample_top.Span = null,
+     /// TF_GLM_PROF=1: each sampled draw's path, rows, bytes received and time.
+     stats: ?sample_top.Stats = null,
++    /// The last draw took the top_k gather, so `full` still holds an older draw's rows (rowsRead refuses it).
++    full_stale: bool = false,
+ 
+     pub fn init(d: *const cuda.Driver, vocab: usize, rows: usize) !Sampler {
+         var m = try cuda.Module.load(d, cuda.kernels.sample);
+@@ -142,8 +144,9 @@ pub const Sampler = struct {
+         try s.rule.uploadAsync(0, std.mem.sliceAsBytes(plan.rules[0..rows]), stream.handle);
+         try s.meta.uploadAsync(0, std.mem.sliceAsBytes(plan.meta[0..rows]), stream.handle);
+         try x.draw(stream, n.lib, n.comm, mine[0].rank, mine[0].logits, span.len(), span.lo, s.rule.ptr, s.meta.ptr, s.tok.ptr, rows);
+-        try stream.synchronize();
++        try s.waiter.synchronize(stream); // TF_CUDA_HOST_WFE: the draws' parked wait, as drawRows and drawFull
+         try s.tok.download(0, std.mem.sliceAsBytes(out[0..rows]));
++        s.full_stale = true; // nothing was gathered into `full` this draw
+         return true;
+     }
+ 
+@@ -189,6 +192,7 @@ pub const Sampler = struct {
+         try cuda.launch.launch(s.draws.draw_fn, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 1024 } }, stream, &args);
+         try s.waiter.synchronize(stream);
+         try s.tok.download(0, std.mem.sliceAsBytes(out[0..rows]));
++        s.full_stale = false; // this draw read whole rows from `full`
+     }
+ 
+     pub fn drawRows(s: *Sampler, stream: cuda.Stream, plan: *const RowRules, out: []u32) !void {
+@@ -201,6 +205,7 @@ pub const Sampler = struct {
+         try s.draws.drawRows(stream, s.full.ptr, s.vocab, s.rule.ptr, s.meta.ptr, s.tok.ptr, rows, scratch);
+         try s.waiter.synchronize(stream);
+         try s.tok.download(0, std.mem.sliceAsBytes(out[0..rows]));
++        s.full_stale = false; // this draw read whole rows from `full`
+     }
+ 
+     /// `full` (bf16 [rows][vocab]) whole on every rank: one broadcast a rank into `stage`, one strided copy a rank.
+@@ -242,8 +247,10 @@ pub const Sampler = struct {
+         try cuda.launch.launch(s.tf_logprob_rows, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 1024 } }, stream, &args);
+     }
+ 
+-    /// The whole rows a draw read (bf16 [rows][vocab]), for checks against the host rule.
++    /// The whole rows a draw read (bf16 [rows][vocab]), for checks against the host rule. A draw that took the top_k
++    /// gather (TF_GLM_SAMPLE_TOPK_GATHER) never fills `full`, so after one this refuses rather than return old rows.
+     pub fn rowsRead(s: *const Sampler, rows: usize, host: []u16) !void {
++        if (s.full_stale) return error.RowsNotGathered;
+         try s.full.download(0, std.mem.sliceAsBytes(host[0 .. rows * s.vocab]));
+     }
+ 
+@@ -328,6 +335,50 @@ test "GLM sampler PROB output is absent from storage and launch" {
+     }
+ }
+ 
++test "GLM sample top-k gather: drawTop declines (whole rows) before any device work when it may not take the gather" {
++    const S = Sampling;
++    var smp: Sampler = undefined; // the predicates read only top, rows and the plan: every other field stays unread
++    smp.top = .{ .top_fn = undefined, .draw_fn = undefined, .pairs = undefined, .world = 3, .rows = 8 };
++    smp.rows = 8;
++    smp.full_stale = false;
++    const stream: cuda.Stream = undefined;
++    const wire: Exchange = .{ .nccl = .{ .lib = undefined, .comm = undefined } };
++    const sp = [_]Span{ .{ .lo = 0, .hi = 51648 }, .{ .lo = 51648, .hi = 103296 }, .{ .lo = 103296, .hi = 154880 } };
++    const mine = [_]Local{.{ .rank = 1, .logits = 0x1000 }};
++    const k20 = rule(S{ .seed = 1, .temperature = 0.7, .top_k = 20 });
++    var out: [8]u32 = undefined;
++    var plan: RowRules = .{};
++    plan.append(2, 5, k20);
++    // the held shares meet in this process (.local): nothing crosses a wire, so the whole rows are already cheap
++    try std.testing.expect(!try smp.drawTop(stream, .local, &sp, &mine, &plan, &out));
++    // a lane holding two ranks' shares (mine.len != 1), or none
++    const two = [_]Local{ .{ .rank = 0, .logits = 0x1000 }, .{ .rank = 1, .logits = 0x2000 } };
++    try std.testing.expect(!try smp.drawTop(stream, wire, &sp, &two, &plan, &out));
++    try std.testing.expect(!try smp.drawTop(stream, wire, &sp, &.{}, &plan, &out));
++    // a shared round mixing top_k: one row with top_k 0 (off) or past k_max sends every row whole, on every rank
++    for ([_]u32{ 0, 65, 1024 }) |k| {
++        var mixed: RowRules = .{};
++        mixed.append(2, 5, k20);
++        mixed.append(1, 9, rule(S{ .seed = 2, .temperature = 0.7, .top_k = k }));
++        try std.testing.expect(!try smp.drawTop(stream, wire, &sp, &mine, &mixed, &out));
++    }
++    // spans for another world, an empty plan, more rows than the pairs hold, too small an output
++    try std.testing.expect(!try smp.drawTop(stream, wire, sp[0..2], &mine, &plan, &out));
++    try std.testing.expect(!try smp.drawTop(stream, wire, &sp, &mine, &RowRules{}, &out));
++    var wide: RowRules = .{};
++    wide.append(9, 5, k20);
++    try std.testing.expect(!try smp.drawTop(stream, wire, &sp, &mine, &wide, &out));
++    try std.testing.expect(!try smp.drawTop(stream, wire, &sp, &mine, &plan, out[0..1]));
++    // the switch off (no Span made): never
++    smp.top = null;
++    try std.testing.expect(!try smp.drawTop(stream, wire, &sp, &mine, &plan, &out));
++    // a declined draw leaves `full` as the whole-row path will fill it
++    try std.testing.expect(!smp.full_stale);
++    smp.full_stale = true;
++    var host: [4]u16 = undefined;
++    try std.testing.expectError(error.RowsNotGathered, smp.rowsRead(0, &host));
++}
++
+ test {
+     _ = sample_top;
+ }
+-- 
+2.43.0
+
