@@ -48,16 +48,20 @@ no effect.
 
 ## Results (published EXL3 weights; sparkDash decode protocol, `sparkdash_decode.py`; cold prefill, `prefill.py`)
 
-Medians of 4 runs at 1 stream and 3 at 4 and 8; the spread between runs is the range in brackets.
+Final run on the served settings (2,400 MHz under the thermal guard, `TF_CUDA_HOST_WFE=1`, `TF_GLM_DFLASH2_ONE_SYNC=1`):
+medians of 6 runs at 1 stream and 4 at 2, 4 and 8 streams, range in brackets.
 
-| | This branch, switch, 2,400 MHz cap | Same, no clock cap | README, switchless ring (old engine) |
+| | This branch, switch | README, switchless ring (old engine) | |
 |---|---|---|---|
-| 1 stream | 75.2-75.8 (67-78) | 72.1-73.3 (67-75) | 77.2 |
-| 2 streams | 96-101 | | 98.0 |
-| 4 streams | 129.0-130.9 (126-133) | 131.5-131.8 (124-134) | 134.3 |
-| 8 streams | 164.8-167.7 (162-171) | 165.5-169.3 (162-171) | 172.7 |
-| Prefill, ~16K tokens | **1,976** | **2,002** | 1,794 |
-| Prefill, ~64K tokens | **2,134** | **2,148** | 1,919 |
+| 1 stream | 74.7 (70.8-82.0) | 77.2 | -3% |
+| 2 streams | **103.5** (101.0-107.8) | 98.0 | +6% |
+| 4 streams | 131.2 (129.0-134.0) | 134.3 | -2% |
+| 8 streams | 163.8 (162.8-167.3) | 172.7 | -5% |
+| Prefill, ~16K tokens | **2,003** | 1,794 | +12% |
+| Prefill, ~64K tokens | **2,170** | 1,919 | +13% |
+
+Clock sweep on the same build (medians at 1 / 4 / 8 streams): no cap 72.1-73.3 / 131.5-131.8 / 165.5-169.3;
+2,400 MHz 75.2-75.8 / 129.0-130.9 / 164.8-167.7. Decode doesn't follow the clock.
 
 - **Correctness:** a 32K-token prompt with a planted fact is answered correctly with thinking off and on, and on a
   prompt-cache hit. Token hashes are byte-identical with `TF_GLM_PROMPT_PAIR` on and off, and across `ring` and
